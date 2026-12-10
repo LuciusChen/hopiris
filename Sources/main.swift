@@ -1,0 +1,199 @@
+import AppKit
+
+private struct MenuBarGraphic: Equatable {
+  struct Reading: Equatable {
+    let number: String, unit: String, idle: Bool
+    init(_ bytes: Double) {
+      idle = bytes < 1000
+      let compact = speed(bytes, compact: true)
+      number = idle ? "0" : String(compact.dropLast())
+      unit = idle ? "K" : String(compact.suffix(1))
+    }
+  }
+
+  private static let mark = Bundle.main.image(forResource: "MenuIcon")
+  let up: Reading?, down: Reading?, estimated: Bool, iconOnly: Bool, direct: Bool
+  var node: String?, dimIdle = true
+
+  func image() -> NSImage {
+    let width: CGFloat = iconOnly ? 18 : node != nil ? 118 : estimated ? 69 : 62
+    let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
+      let markRect = NSRect(x: 1, y: 3, width: 16, height: 16)
+      Self.mark?.draw(in: markRect, from: .zero, operation: .sourceOver, fraction: up == nil ? 0.45 : 1)
+      if direct || up == nil {
+        NSColor.black.setFill()
+        NSBezierPath(ovalIn: .init(x: 15, y: 2, width: 2.5, height: 2.5)).fill()
+      }
+      guard !iconOnly else { return true }
+      if let node {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        (node as NSString).draw(in: .init(x: 20, y: 4, width: width - 21, height: 15),
+          withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.black, .paragraphStyle: paragraph])
+        return true
+      }
+
+      let digits = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+      let units = NSFont.systemFont(ofSize: 9, weight: .medium)
+      func text(_ value: String, _ font: NSFont, _ alpha: CGFloat) -> NSAttributedString {
+        NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: NSColor.black.withAlphaComponent(alpha)])
+      }
+      if estimated { text("≈", units, 0.85).draw(at: .init(x: 18, y: 5)) }
+      let arrowX: CGFloat = estimated ? 27 : 20
+      let widest = [up, down].map { text($0?.number ?? "—", digits, 1).size().width }.max() ?? 0
+      let unitX = min(width - 9, arrowX + 9 + ceil(widest) + 1)
+      for (reading, upload, baseline) in [(up, true, CGFloat(12)), (down, false, CGFloat(2))] {
+        let alpha: CGFloat = reading == nil || (reading?.idle == true && dimIdle) ? 0.72 : 1
+        let number = text(reading?.number ?? "—", digits, alpha)
+        number.draw(at: .init(x: (unitX - 1 - number.size().width).rounded(), y: (baseline + digits.descender).rounded()))
+        if let reading { text(reading.unit, units, alpha).draw(at: .init(x: unitX, y: (baseline + units.descender).rounded())) }
+
+        let center = baseline + 4
+        let direction: CGFloat = upload ? 1 : -1
+        let arrow = NSBezierPath()
+        arrow.move(to: .init(x: arrowX + 3, y: center + 3 * direction))
+        arrow.line(to: .init(x: arrowX + 6, y: center - direction))
+        arrow.line(to: .init(x: arrowX, y: center - direction))
+        arrow.close()
+        arrow.appendRect(.init(x: arrowX + 2, y: upload ? center - 3 : center + 1, width: 2, height: 2))
+        NSColor.black.withAlphaComponent(alpha).setFill()
+        arrow.fill()
+      }
+      return true
+    }
+    image.isTemplate = true
+    return image
+  }
+}
+
+@MainActor final class MenuApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+  let monitor = Monitor(), popover = NSPopover()
+  lazy var panel = Panel(monitor)
+  var item: NSStatusItem!
+  private var graphic: MenuBarGraphic?
+  private var outsideClickMonitor: Any?, escapeMonitor: Any?
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    guard let b = item.button else { return }
+    b.title = ""
+    b.target = self
+    b.action = #selector(toggle)
+    b.imagePosition = .imageOnly
+    b.imageScaling = .scaleNone
+    popover.behavior = .transient
+    popover.delegate = self
+    popover.contentViewController = panel
+    monitor.onChange = { [weak self] change in self?.update(change) }
+    update()
+    monitor.start()
+    #if DEBUG
+      if CommandLine.arguments.contains("--show-panel") {
+        DispatchQueue.main.async { [weak self] in self?.toggle() }
+      }
+    #endif
+  }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    if !popover.isShown { toggle() }
+    return true
+  }
+  func update(_ change: Monitor.Change = .all) {
+    let rate: Rate?
+    if monitor.mergePeers, let local = monitor.total, let peer = monitor.peers.total {
+      rate = local + peer
+    } else {
+      rate = monitor.mergePeers ? nil : monitor.total
+    }
+    let style = UserDefaults.standard.string(forKey: "menuStyle") ?? "dual"
+    var node: String?
+    if style == "node" {
+      if monitor.config?.mode?.lowercased() == "direct" { node = localized("Direct") }
+      else if let tag = monitor.primaryOutbounds.first, monitor.total != nil {
+        let leaf = selectedPath(from: tag, in: monitor.proxies).last ?? tag
+        node = [leaf, monitor.proxies[leaf]?.latency].compactMap { $0 }.joined(separator: "  ")
+      } else { node = "—" }
+    }
+    let next = MenuBarGraphic(
+      up: rate.map { .init($0.up) }, down: rate.map { .init($0.down) },
+      estimated: monitor.mergePeers,
+      iconOnly: style == "icon" || style == "dual" && monitor.hideIdle && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
+      direct: monitor.config?.mode?.lowercased() == "direct", node: node,
+      dimIdle: UserDefaults.standard.object(forKey: "dimIdle") as? Bool ?? true)
+    if next != graphic {
+      item.button?.image = next.image()
+      graphic = next
+    }
+    let scope =
+      monitor.mergePeers
+      ? localized("Estimated sing-box and Tailscale traffic") : localized("sing-box traffic")
+    let readings =
+      rate.map {
+        localized("%1$@, upload %2$@, download %3$@", scope, speed($0.up), speed($0.down))
+      } ?? scope
+    let status =
+      readings + " · " + monitor.apiStatus
+      + (monitor.mergePeers ? " · Tailscale " + monitor.peerStatus : "")
+    item.button?.toolTip = status
+    item.button?.setAccessibilityLabel(status)
+    if monitor.open { panel.refresh(change) }
+  }
+  @objc func toggle() {
+    guard let b = item.button else { return }
+    if popover.isShown {
+      popover.performClose(nil)
+      return
+    }
+    _ = panel.view
+    monitor.setOpen(true)
+    NSApp.activate(ignoringOtherApps: true)
+    popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+    if let window = panel.view.window, window.canBecomeKey { window.makeKey() }
+  }
+  func popoverWillShow(_ notification: Notification) {
+    escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      if let self, event.keyCode == 53, self.popover.isShown, self.panel.goBack() { return nil }
+      return event
+    }
+    // An accessory app can show its panel while another application is still active.
+    outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+      matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+    ) { [weak self] _ in
+      self?.popover.performClose(nil)
+    }
+  }
+  func applicationDidResignActive(_ notification: Notification) {
+    if popover.isShown { popover.performClose(nil) }
+  }
+  func popoverDidClose(_ notification: Notification) {
+    if let outsideClickMonitor {
+      NSEvent.removeMonitor(outsideClickMonitor)
+      self.outsideClickMonitor = nil
+    }
+    if let escapeMonitor {
+      NSEvent.removeMonitor(escapeMonitor)
+      self.escapeMonitor = nil
+    }
+    monitor.setOpen(false)
+    panel.resetNavigation()
+  }
+}
+
+@main struct Entry {
+  @MainActor static func main() {
+    // macOS gives each login session a user-specific temporary directory. Keep the
+    // lock file in place so concurrent launches always contend for the same inode.
+    let lockURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "org.singboxmenu.monitor.lock")
+    let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+    guard fd >= 0 else { return }
+    defer { close(fd) }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+
+    let application = NSApplication.shared
+    let delegate = MenuApp()
+    application.delegate = delegate
+    application.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { application.run() }
+  }
+}

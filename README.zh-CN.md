@@ -1,0 +1,59 @@
+# Hopiris
+
+Hopiris 是 sing-box 的独立 macOS 菜单栏应用。点开菜单栏即可查看连接走了哪个出口、切换节点，以及查看 Tailscale 对端当前走直连还是 DERP 中转。应用使用 Swift 和 AppKit，跟随系统语言和外观，支持简体中文、繁体中文和英文。
+
+[English](README.md)
+
+## 开始使用
+
+在安装了 Xcode 或 Command Line Tools 的 Mac 上运行以下命令。最低运行系统为 macOS 13。
+
+```sh
+git clone https://github.com/LuciusChen/hopiris.git
+cd hopiris
+./build.sh
+open build/Hopiris.app
+```
+
+运行 sing-box 后，在 Hopiris 的「设置」中填写本机 Clash API 的端口和密钥。默认地址为 `127.0.0.1:9090`，密钥保存在登录钥匙串。已启用 Clash API 的配置可以直接使用。使用独立 Tailscale 客户端时，也可在 Tailnet 页查看对端。
+
+如需启用接口，可将以下字段合并到正在使用的 sing-box 配置，在 SFM 中重新载入。将示例密钥替换成自己的值，再在监视器中填写相同的值。
+
+```json
+{
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "replace-with-your-secret"
+    }
+  }
+}
+```
+
+## 控制台
+
+菜单栏左侧使用 sing-box 官方 MenuIcon 的 Regular-M 字形，右侧上排显示上传、下排显示下载。点击可展开面板。每个方向低于 1 KB/s 时显示淡色的 `0 K`，设置中可选择空闲时只显示图标。界面跟随系统语言与外观。
+
+- **模式与出口**　面板使用 Clash API 的 `mode-list` 确定可切换的模式。点出口进入同一弹窗的二级页，Selector 可手动选节点，URLTest 显示自动选择的结果。节点切换经控制器回读确认后返回。按 Esc 可逐级返回，首页按 Esc 收起面板。
+- **测速**　首页测主要出口，节点页测本组选项对应的实际节点。每个节点经自己的出站访问 gstatic 的 `generate_204`，同一节点只测一次，最多 4 个并发请求。延迟来自控制器的测速历史。
+- **最近连接**　打开面板时订阅 `/connections`，列表展示应用、域名与出口，展开后可查看协议和命中规则。已观察到的连接结束后保留 45 秒。速率来自 `/traffic` 的 3 秒加权平均。
+- **异常**　后台订阅 `/logs?level=warn`，最近 100 条真实告警与错误保存在内存。已知格式的连接错误直接显示目标和原因，详情保留核心日志原文。日志流断开时显示连接状态。
+- **Tailscale**　独立客户端的对端单独统计。打开面板时探测所选对端，默认优先子网路由器。默认每 5 分钟自动探测，可在设置中改为 15 分钟或仅手动。点对端可看最近探测时间、传输路径、子网并切换对端。本机单列，离线设备默认收起。同名对端显示各自的 MagicDNS 名称。设置中可将对端速率计入菜单栏，以 ≈ 标记合并估算值。
+- **终端代理**　复制可识别的本机 HTTP、mixed 或 SOCKS 代理命令。优先使用设置中填写的 HTTP/mixed 入站端口，其次使用控制器报告的端口与系统启用的回环代理。未发现端口时会打开设置。
+- **刷新与退出**　刷新重新读取控制器数据并刷新对端探测。电源图标退出 Hopiris，SFM 继续运行。
+
+## 打包
+
+运行 `./package-dmg.sh` 会在 build 目录生成当前架构的安装映像。
+
+默认构建使用本地 ad-hoc 签名。对外分发时，在本机登录钥匙串中准备好带私钥的 Developer ID Application 证书。首次使用公证服务时，在终端运行 `xcrun notarytool store-credentials Hopiris`，按提示在本机完成认证。
+
+```sh
+NOTARY_PROFILE=Hopiris ./package-dmg.sh --release build/release
+```
+
+正式打包会启用 Hardened Runtime，为 App 和 DMG 签名，提交 DMG 公证，并装订、验证公证票据。钥匙串有多个分发身份时，用环境变量 `DEVELOPER_ID_APPLICATION` 指定目标证书的完整名称或 SHA-1 指纹。已有公证凭据可直接用其名称替换 `NOTARY_PROFILE`。
+
+## 许可
+
+Hopiris 采用 GPL-3.0-or-later。菜单栏图形取自 SagerNet 的 sing-box for Apple。详见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。

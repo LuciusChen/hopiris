@@ -1,0 +1,301 @@
+import AppKit
+import Foundation
+
+private final class ControllerFixture: URLProtocol {
+  private static var mode = "Rule", choice = "Auto"
+  private static let lock = NSLock()
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func stopLoading() {}
+  override func startLoading() {
+    Self.lock.lock()
+    defer { Self.lock.unlock() }
+    let url = request.url!
+    var body = request.httpBody ?? Data()
+    if body.isEmpty, let stream = request.httpBodyStream {
+      stream.open()
+      defer { stream.close() }
+      var bytes = [UInt8](repeating: 0, count: 128)
+      while true {
+        let n = stream.read(&bytes, maxLength: bytes.count)
+        if n <= 0 { break }
+        body.append(contentsOf: bytes.prefix(n))
+      }
+    }
+    let fields = (try? JSONDecoder().decode([String: String].self, from: body)) ?? [:]
+    var status = 200
+    let response: [String: Any]
+    switch (request.httpMethod, url.path) {
+    case ("GET", "/configs"): response = ["mode": Self.mode, "mode-list": ["Rule", "Direct"]]
+    case ("GET", "/proxies"):
+      response = [
+        "proxies": [
+          "GLOBAL": ["type": "Fallback", "all": ["Proxy"], "now": "Proxy"],
+          "Proxy": ["type": "Selector", "all": ["Auto", "jp"], "now": Self.choice],
+          "Auto": ["type": "URLTest", "all": ["hk"], "now": "hk"],
+          "IPv6": ["type": "URLTest", "all": ["jp"], "now": "jp"], "hk": ["type": "Trojan"],
+          "jp": ["type": "Trojan"],
+        ]
+      ]
+    case ("PATCH", "/configs") where fields["mode"] == "Direct":
+      Self.mode = "Direct"
+      response = [:]
+    case ("PUT", "/proxies/Proxy") where fields["name"] == "jp":
+      Self.choice = "jp"
+      response = [:]
+    case ("GET", "/proxies/jp/delay"), ("GET", "/proxies/hk/delay"): response = ["delay": 45]
+    default:
+      status = 400
+      response = [:]
+    }
+    client?.urlProtocol(
+      self,
+      didReceive: HTTPURLResponse(
+        url: url, statusCode: status, httpVersion: nil, headerFields: nil)!,
+      cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: response))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+}
+
+@main struct Checks {
+  static func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+    try JSONDecoder().decode(type, from: Data(json.utf8))
+  }
+  @MainActor static func waitForAction(_ monitor: Monitor) async throws {
+    for _ in 0..<200 {
+      if !monitor.busy { return }
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    throw Failure("Fixture action timed out")
+  }
+  @MainActor static func main() async throws {
+    if CommandLine.arguments.contains("--layout") {
+      _ = NSApplication.shared
+      let session = URLSessionConfiguration.ephemeral
+      session.protocolClasses = [ControllerFixture.self]
+      let monitor = Monitor(key: "", configuration: session)
+      await monitor.loadRouting()
+      let panel = Panel(monitor)
+      monitor.onChange = { panel.refresh($0) }
+      _ = panel.view
+      panel.refresh()
+      precondition(
+        panel.preferredContentSize.width == 404
+          && (380...670).contains(panel.preferredContentSize.height))
+      if let flag = CommandLine.arguments.firstIndex(of: "--expect-language") {
+        let language = CommandLine.arguments[flag + 1]
+        let expected = [
+          "en": ("Settings", "Controller returned HTTP 401"),
+          "zh-Hans": ("设置", "控制器返回 HTTP 401"),
+          "zh-Hant": ("設定", "控制器傳回 HTTP 401"),
+        ][language]!
+        func hasSettings(_ view: NSView) -> Bool {
+          (view as? NSButton)?.title == expected.0 || view.subviews.contains(where: hasSettings)
+        }
+        precondition(Bundle.main.preferredLocalizations.first == language)
+        precondition(hasSettings(panel.view))
+        precondition(localized("Controller returned HTTP %ld", 401) == expected.1)
+        print("Verified", language, "panel and formatted errors")
+      }
+      func findButton(_ root: NSView, matching: (NSButton) -> Bool) -> NSButton? {
+        guard !root.isHidden else { return nil }
+        if let b = root as? NSButton, matching(b) { return b }
+        for child in root.subviews { if let b = findButton(child, matching: matching) { return b } }
+        return nil
+      }
+      func openProxy() {
+        let row = findButton(panel.view) { $0.toolTip == "Proxy → Auto → hk" }
+        precondition(row != nil)
+        row?.performClick(nil)
+        precondition(
+          findButton(panel.view) { $0.toolTip == localized("Test nodes in this group") } != nil)
+        precondition(findButton(panel.view) { $0.title == localized("Nodes") } != nil)
+      }
+      for title in [localized("Connections"), "Tailnet", localized("Nodes"), localized("Overview")] {
+        let tab = findButton(panel.view) { $0.title == title }
+        precondition(tab != nil)
+        tab?.performClick(nil)
+        if title == localized("Connections") {
+          precondition(findButton(panel.view) { $0.toolTip == localized("Pause list") } != nil)
+        }
+      }
+      func allViews(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(allViews) }
+      let scrollViews = allViews(panel.view).compactMap { $0 as? NSScrollView }
+      precondition(!scrollViews.isEmpty && scrollViews.allSatisfy { !$0.hasVerticalScroller && !$0.hasHorizontalScroller })
+      findButton(panel.view) { $0.title == localized("Settings") }?.performClick(nil)
+      let scroll = scrollViews[0]
+      let window = NSWindow(contentRect: .init(origin: .zero, size: panel.preferredContentSize),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+      window.contentView = panel.view
+      panel.view.layoutSubtreeIfNeeded()
+      precondition(scroll.contentView.documentRect.height > scroll.contentView.bounds.height)
+      let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -80, wheel2: 0, wheel3: 0)!
+      scroll.scrollWheel(with: NSEvent(cgEvent: wheel)!)
+      try await Task.sleep(nanoseconds: 150_000_000)
+      precondition(scroll.contentView.bounds.minY > 0, "Hidden-scroller settings must still scroll")
+      precondition(panel.goBack())
+      let initialSize = panel.preferredContentSize
+      openProxy()
+      precondition(panel.preferredContentSize.width == initialSize.width)
+      precondition(panel.goBack() && !panel.goBack())
+      openProxy()
+      let child = findButton(panel.view) { $0.toolTip?.hasPrefix("jp ·") == true }
+      precondition(child != nil)
+      child?.performClick(nil)
+      try await waitForAction(monitor)
+      precondition(monitor.proxies["Proxy"]?.now == "jp" && !panel.goBack())
+      precondition(findButton(panel.view) { $0.title == localized("Copy proxy env") } != nil)
+      print(
+        "Verified hidden scrollbars, wheel scrolling, four tabs, back navigation and node selection at",
+        panel.preferredContentSize)
+      return
+    }
+    let meta = try decode(Connection.Metadata.self, #"{"processPath":"/Applications/Example.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper"}"#)
+    precondition(meta.clientName(mergeBundle: true) == "Example" && meta.clientName(mergeBundle: false) == "Helper")
+    precondition(meta.appBundlePath == "/Applications/Example.app")
+    let tool = try decode(Connection.Metadata.self, #"{"process":"/opt/local/bin/curl"}"#)
+    precondition(tool.clientName(mergeBundle: true) == "curl" && tool.appBundlePath == nil)
+    let session = URLSessionConfiguration.ephemeral
+    session.protocolClasses = [ControllerFixture.self]
+    let fixture = Monitor(key: "", configuration: session)
+    await fixture.loadRouting()
+    precondition(fixture.config?.mode == "Rule" && fixture.primaryOutbounds == ["Proxy", "IPv6"])
+    var updates = 0
+    fixture.onChange = { _ in updates += 1 }
+    await fixture.loadRouting()
+    precondition(updates == 0, "An unchanged controller snapshot must not rebuild the node list")
+    fixture.selectMode("Global")
+    precondition(!fixture.busy)
+    fixture.selectMode("Direct")
+    try await waitForAction(fixture)
+    precondition(fixture.config?.mode == "Direct" && fixture.actionStatus.isEmpty)
+    var confirmed = false
+    fixture.selectNode(group: "Proxy", node: "jp") { confirmed = true }
+    try await waitForAction(fixture)
+    precondition(confirmed && fixture.proxies["Proxy"]?.now == "jp")
+    fixture.testExits(group: "Proxy")
+    try await waitForAction(fixture)
+    precondition(fixture.actionStatus == localized("Latencies updated"))
+    let controller = Monitor(key: "")
+    let address = URL(string: "http://127.0.0.1:9090/traffic")!
+    let unauthorized = HTTPURLResponse(
+      url: address, statusCode: 401, httpVersion: nil, headerFields: nil)!
+    for (key, expected) in [
+      ("", "API secret required (HTTP 401)"), ("test-value", "API secret rejected (HTTP 401)"),
+    ] {
+      controller.key = key
+      do {
+        try controller.checkControllerResponse(unauthorized)
+        preconditionFailure("An unauthorized response must not be counted as traffic.")
+      } catch let failure as Failure {
+        precondition(failure.message == localized(expected))
+      }
+    }
+    try controller.checkControllerResponse(
+      HTTPURLResponse(url: address, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    var avg = WindowRate()
+    _ = avg.push(.init(down: 15, up: 0), end: 1, seconds: 1)
+    _ = avg.push(.init(down: 0, up: 9), end: 2, seconds: 1)
+    let mean = avg.push(.init(down: 6, up: 0), end: 4, seconds: 2)
+    precondition(mean == Rate(down: 4, up: 3))
+    precondition(
+      Totals(download: 2, upload: 5).since(Totals(download: 99, upload: 100), seconds: 1) == Rate())
+    let fixtures =
+      #"{"connections":[{"id":"a","metadata":{"destinationIP":"192.168.1.20","destinationPort":"445"},"chains":["lan"],"upload":20,"download":100},{"id":"b","metadata":{"host":"example.net","destinationPort":"443"},"chains":["hk","select"],"upload":4,"download":11}]}"#
+    let second = fixtures.replacingOccurrences(of: "\"download\":100", with: "\"download\":180")
+    let out = try decode(
+      Outbounds.self,
+      #"{"proxies":{"hk":{"type":"Hysteria2"},"select":{"type":"Selector","all":["hk"],"now":"hk"},"lan":{"type":"Direct"}}}"#
+    )
+    let groups = try decode(
+      Outbounds.self,
+      #"{"proxies":{"GLOBAL":{"type":"Fallback","all":["main"],"now":"main"},"main":{"type":"Selector","all":["auto"],"now":"auto"},"auto":{"type":"URLTest","all":["jp"],"now":"jp"},"jp":{"type":"Trojan"},"loop":{"type":"Selector","all":["loop"],"now":"loop"}}}"#
+    )
+    precondition(selectedPath(from: "GLOBAL", in: groups.proxies) == ["main", "auto", "jp"])
+    precondition(selectedPath(from: "loop", in: groups.proxies).isEmpty)
+    precondition(selectedPath(from: "GLOBAL", in: out.proxies).isEmpty)
+    precondition(ControllerConfig(mode: "rULE").displayMode == localized("Rule"))
+    precondition(ControllerConfig(mode: "Work").displayMode == "Work")
+    precondition(ControllerConfig(mode: "").displayMode == nil)
+    let config = try decode(
+      ControllerConfig.self, #"{"mode":"Rule","mode-list":["Rule","Direct"],"mixed-port":0}"#)
+    precondition(config.modes == ["Rule", "Direct"])
+    precondition(TerminalProxy.discover(override: 0, config: config, system: [:]) == nil)
+    precondition(
+      TerminalProxy.discover(override: 8011, config: config, system: [:])?.command
+        == "export http_proxy=http://127.0.0.1:8011 https_proxy=http://127.0.0.1:8011")
+    precondition(
+      TerminalProxy.discover(
+        override: 0, config: config,
+        system: ["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 1080])?.command
+        == "export all_proxy=socks5h://127.0.0.1:1080")
+    precondition(CoreEvent(LogFrame(type: "info", payload: "EOF")) == nil)
+    let warning = CoreEvent(LogFrame(type: "warn", payload: "TLS handshake timeout"))
+    precondition(warning?.level == "warn" && warning?.text == "TLS handshake timeout")
+    precondition(CoreEvent(LogFrame(type: "error", payload: "EOF"))?.text == "EOF")
+    let timedOut = CoreEvent(
+      LogFrame(
+        type: "error",
+        payload:
+          "[7 5s] connection: open connection to [2001:db8::1]:443 using outbound/direct[DIRECT]: dial: i/o timeout"
+      ))
+    precondition(
+      timedOut?.destination == "[2001:db8::1]:443" && timedOut?.outbound == "DIRECT"
+        && timedOut?.summary == localized("Timeout"))
+    let relay = ProbeResult(line: "pong from peer via DERP(hkg) in 42ms", at: Date())
+    let direct = ProbeResult(line: "pong from peer via [2001:db8::1]:41641 in 9ms", at: Date())
+    precondition(
+      relay?.displayRoute == "DERP · HKG" && direct?.displayRoute == localized("Direct")
+        && direct?.latency == "9 ms")
+    let dns = CoreEvent(
+      LogFrame(
+        type: "error",
+        payload:
+          "[7 5s] dns: exchange failed for example.net. IN A: mDNSResponder query timeout for example.net."
+      ))
+    precondition(dns?.destination == "example.net." && dns?.summary == localized("Timeout"))
+    let measured = try decode(Outbound.self, #"{"type":"Trojan","history":[{"delay":131}]}"#)
+    precondition(measured.delay == 131)
+    precondition(isIPAddress("192.168.1.20") && isIPAddress("fe80::1%en0") && !isIPAddress("not-an-ip"))
+    var flows = Flows()
+    for (index, data) in [fixtures, second].enumerated() {
+      flows.ingest(
+        try decode(Snapshot.self, data).connections!, at: Double(index), proxies: out.proxies)
+    }
+    precondition(flows.rows["a"]?.rate.down == 80 && flows.rows["a"]?.isProxy == false)
+    precondition(flows.rows["b"]?.isProxy == true)
+    flows.ingest([], at: 2, proxies: [:])
+    precondition(flows.rows["a"]?.rate == Rate())
+    flows.ingest([], at: 46, proxies: [:])
+    precondition(flows.rows.isEmpty)
+    var peers = Peers()
+    let sample =
+      #"{"BackendState":"Running","Peer":{"peer1":{"HostName":"router","RxBytes":100,"TxBytes":30}}}"#
+    peers.ingest(try decode(TailStatus.self, sample), at: 0)
+    precondition(peers.total == nil)
+    let beforeTraffic = peers
+    peers.ingest(
+      try decode(TailStatus.self, sample.replacingOccurrences(of: "100", with: "1000")), at: 3)
+    precondition(peers.total == Rate(down: 300, up: 0) && peers.sameDevices(as: beforeTraffic))
+    peers.ingest(try decode(TailStatus.self, #"{"BackendState":"Stopped"}"#), at: 6)
+    precondition(peers.total == nil)
+    let identities = """
+      {"BackendState":"Running","Self":{"ID":"local","HostName":"Mac","TailscaleIPs":["100.64.0.1"]},
+      "Peer":{"selfAlias":{"ID":"local"},"selfIP":{"TailscaleIPs":["100.64.0.1"]},
+      "otherMac":{"ID":"oldMac","HostName":"Mac","Online":false},
+      "phone1":{"ID":"one","HostName":"iPhone 16","DNSName":"iphone-16-1.example.","Online":true},
+      "phone2":{"ID":"two","HostName":"iPhone 16","DNSName":"iphone-16.example.","Online":false,
+      "LastSeen":"2026-12-09T18:44:12.317Z"}}}
+      """
+    peers.ingest(try decode(TailStatus.self, identities), at: 10)
+    precondition(peers.local?.ID == "local" && peers.localIP == "100.64.0.1")
+    precondition(Set(peers.items.keys) == ["otherMac", "phone1", "phone2"])
+    precondition(peers.items["phone1"]?.dnsLabel == "iphone-16-1" && peers.items["phone2"]?.lastSeenDate != nil)
+    let ws = try decode(TrafficMessage.self, #"{"up":56000,"down":580000}"#)
+    precondition(speed(99_949_000, compact: true) == "99.9M" && speed(99_950_000, compact: true) == "100M")
+    precondition(speed(999_499, compact: true) == "999K" && speed(999_500, compact: true) == "1.0M")
+    precondition(speed(ws.up, compact: true) == "56K" && speed(ws.down, compact: true) == "580K")
+    print("Passed traffic, connection, routing, peer accounting, smoothing and retention checks.")
+  }
+}

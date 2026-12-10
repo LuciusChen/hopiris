@@ -1,0 +1,36 @@
+# Hopiris
+
+A native macOS menu bar companion for sing-box. See which app opened a connection, which outbound handled it, and whether your Tailscale peer is reachable directly or through a DERP relay.
+
+[简体中文](README.zh-CN.md)
+
+## Getting started
+
+Build on a Mac with Xcode or the Command Line Tools installed. Hopiris runs on macOS 13 or later.
+
+```sh
+git clone https://github.com/LuciusChen/hopiris.git
+cd hopiris
+./build.sh
+open build/Hopiris.app
+```
+
+Start your sing-box client, click the menu bar icon, and open **Settings**. Enter the port and secret of your local Clash API controller. Hopiris defaults to `127.0.0.1:9090` and stores the secret in the macOS login keychain. If you already use a Clash dashboard, use the same local controller. For a configuration example, see the [setup guide](README.zh-CN.md#开始使用).
+
+## In the menu bar
+
+- **Traffic** shows upload above download, averaged over three seconds. The default counts traffic handled by sing-box. Independent Tailscale peer traffic is shown separately. Enabling the combined estimate marks the menu bar reading with ≈.
+- **Outbounds** shows the current mode and the chain from selector to node. Switch modes supported by your controller, pick a node in a manual selector, or test latency. Automatic groups show the node selected by sing-box.
+- **Connections** shows recent destinations, applications when reported by the controller, and matched routing rules. Warnings and errors come from the controller log stream.
+- **Tailnet** shows devices from the optional standalone Tailscale client. Probe a peer to see the transport and latency, including the relay region when available.
+- **Copy proxy env** copies shell exports for your local HTTP, mixed, or SOCKS inbound.
+
+The interface follows the system appearance and preferred language (English, Simplified Chinese, or Traditional Chinese).
+
+## Building a disk image
+
+Run `./package-dmg.sh` to create a DMG for your Mac’s architecture under `build/`. The default build is signed locally for testing. To create a signed and notarized distribution build, pass `--release` with an existing Developer ID Application identity and a notarytool keychain profile.
+
+## License
+
+Hopiris is licensed under GPL-3.0-or-later. The menu bar glyph is adapted from SagerNet’s sing-box for Apple. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

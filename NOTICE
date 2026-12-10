@@ -1,0 +1,11 @@
+Hopiris
+Copyright (C) 2026 LuciusChen
+SPDX-License-Identifier: GPL-3.0-or-later
+
+The menu bar glyph in Artwork/MenuIcon.svg and Resources/MenuIcon.pdf
+comes from sing-box for Apple.
+Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
+SPDX-License-Identifier: GPL-3.0-or-later
+Source: https://github.com/SagerNet/sing-box-for-apple/blob/b3808dbcb58fdaa61d8453db7c513665515f8e84/MacLibrary/Assets.xcassets/MenuIcon.symbolset/menu_icon.svg
+Adapted for Hopiris on 2026-12-10 by extracting the Regular-M glyph,
+adjusting the viewBox, and exporting a PDF for AppKit.
