@@ -15,6 +15,7 @@ private enum Ink {
   static let muted = NSColor.secondaryLabelColor, hair = NSColor.separatorColor
   static let green = pair(0x087951, 0x70debb), purple = pair(0x746296, 0xb5a9d5)
   static let warning = pair(0xa4590b, 0xf9c665)
+  static let tileText = pair(0x606875, 0xb9bec9)
   static let tile = pair(0xffffff, 0x393c44).withAlphaComponent(0.72)
   static var accent: NSColor {
     switch UserDefaults.standard.string(forKey: "panelAccent") {
@@ -296,7 +297,7 @@ extension Connection {
   let button = FlatButton()
   private let icon = NSImageView(), title = label("", size: 12, weight: .semibold)
   private let subtitle = label("", size: 10.5), exit = label("", size: 11, weight: .medium)
-  private let rate = label("", size: 10, numeric: true)
+  private let rate = label("", size: 10, numeric: true), region = TileBadge()
   private static let icons: NSCache<NSString, NSImage> = {
     let cache = NSCache<NSString, NSImage>()
     cache.countLimit = 160
@@ -307,7 +308,7 @@ extension Connection {
     identity.addArrangedSubview(title)
     identity.addArrangedSubview(subtitle)
     outgoing.alignment = .trailing
-    outgoing.addArrangedSubview(exit)
+    outgoing.addArrangedSubview(line([region, exit], gap: 3))
     outgoing.addArrangedSubview(rate)
     subtitle.textColor = Ink.muted
     rate.textColor = Ink.muted
@@ -326,7 +327,7 @@ extension Connection {
     self.title.stringValue = title
     self.subtitle.stringValue = subtitle
     self.subtitle.isHidden = subtitle.isEmpty
-    exit.stringValue = outbound
+    region.showName(outbound, node: !warn, in: exit)
     exit.textColor = warn ? Ink.warning : .secondaryLabelColor
     rate.stringValue = speed
     rate.isHidden = speed.isEmpty
@@ -362,47 +363,170 @@ private final class LatencyBar: NSView {
   }
 }
 
-private final class RouteTile: FlatButton {
-  let caption: NSTextField, name: NSTextField, detail = label("", size: 10, weight: .medium, numeric: true)
-  let bar = LatencyBar(), chevron = symbol("chevron.right", 8)
-  var tone: NSColor? { didSet { needsDisplay = true } }
-  init(hero: Bool) {
-    caption = label("", size: 10, weight: .semibold)
-    name = label("", size: hero ? 17 : 12, weight: .semibold)
-    super.init()
-    let stack = column(hero ? 6 : 2)
-    let head = line([caption, space(), hero ? chevron : detail], gap: 2)
-    fill(head, in: stack)
-    fill(name, in: stack)
-    if hero {
-      bar.heightAnchor.constraint(equalToConstant: 4).isActive = true
-      fill(bar, in: stack)
-      fill(detail, in: stack)
+private final class TileBadge: NSTextField {
+  var tint: NSColor? {
+    didSet {
+      if tint != oldValue { needsDisplay = true }
+      textColor = tint ?? Ink.tileText
     }
-    pin(stack, to: self, x: hero ? 12 : 9, y: hero ? 10 : 5)
-    caption.textColor = Ink.muted
-    detail.textColor = Ink.muted
+  }
+  init() {
+    super.init(frame: .zero)
+    isEditable = false
+    isSelectable = false
+    isBordered = false
+    drawsBackground = false
+    alignment = .center
+    font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+    lineBreakMode = .byTruncatingTail
+    setContentHuggingPriority(.required, for: .horizontal)
   }
   required init?(coder: NSCoder) { fatalError() }
-  func display(_ caption: String, _ name: String, _ detail: String, help: String, action: @escaping () -> Void) {
-    self.caption.stringValue = caption
-    self.name.stringValue = name
-    self.detail.stringValue = detail
+  private var lastNode: String?
+  func showName(_ text: String, node: Bool, in field: NSTextField) {
+    guard node else {
+      lastNode = nil
+      isHidden = true
+      field.stringValue = text
+      return
+    }
+    guard lastNode != text else { return }
+    lastNode = text
+    let code = regionCode(text)
+    let clean = text.first.flatMap(flagCode) == nil ? text : String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
+    field.stringValue = clean.isEmpty ? text : clean
+    isHidden = code == nil || field.stringValue.uppercased() == code
+    stringValue = code ?? ""
+    switch code {
+    case "HK", "JP": tint = .systemRed
+    case "SG": tint = Ink.green
+    case "TW": tint = .systemBlue
+    default: tint = Ink.tileText
+    }
+  }
+  override var intrinsicContentSize: NSSize {
+    let size = super.intrinsicContentSize
+    return NSSize(width: size.width + 6, height: size.height)
+  }
+  override func draw(_ rect: NSRect) {
+    if let tint {
+      tint.withAlphaComponent(0.14).setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
+    }
+    super.draw(rect)
+  }
+}
+
+private final class RouteTile: NSView {
+  enum Style { case wide, primary, outbound, peer, compact }
+  private(set) var style: Style?
+  let button = FlatButton()
+  private lazy var copy = FlatButton("", symbol: "doc.on.doc", help: localized("Copy"))
+  let caption = label("", size: 10, weight: .semibold), name = label("", weight: .semibold)
+  let detail = label("", size: 10, numeric: true), metric = label("", size: 20, weight: .bold, numeric: true)
+  let note = label("", size: 10, numeric: true), address = label("", size: 10, numeric: true)
+  let bar = LatencyBar(), chevron = symbol("chevron.right", 8), region = TileBadge(), route = TileBadge()
+  private lazy var footer: NSStackView = {
+    let stack = column(1), divider = Surface(Ink.hair)
+    divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+    fill(divider, in: stack)
+    fill(line([address, space(), copy], gap: 3), in: stack)
+    return stack
+  }()
+  private var content: NSView?
+  var tone: NSColor? { didSet { if tone != oldValue { needsDisplay = true } } }
+  var dim = false { didSet { if dim != oldValue { needsDisplay = true } } }
+
+  init() {
+    super.init(frame: .zero)
+    pin(button, to: self)
+    for field in [caption, detail, note, address] { field.textColor = Ink.tileText }
+    metric.setContentCompressionResistancePriority(.required, for: .horizontal)
+    bar.heightAnchor.constraint(equalToConstant: 4).isActive = true
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  func arrange(_ style: Style) {
+    guard self.style != style else { return }
+    self.style = style
+    content?.removeFromSuperview()
+    let stack = column(style == .compact ? 1 : 4)
+    let title = line([region, name], gap: 5)
+    let primary = style == .primary || style == .wide
+    name.font = .systemFont(ofSize: primary ? 17 : style == .compact ? 12 : 14, weight: .semibold)
+    let root: NSStackView
+    switch style {
+    case .wide:
+      fill(line([caption, detail, space()], gap: 5), in: stack)
+      fill(title, in: stack)
+      fill(bar, in: stack)
+      let stats = column(2)
+      stats.alignment = .trailing
+      for view in [chevron, metric, note] { stats.addArrangedSubview(view) }
+      stats.widthAnchor.constraint(greaterThanOrEqualToConstant: 66).isActive = true
+      let separator = Surface(Ink.hair)
+      separator.widthAnchor.constraint(equalToConstant: 1).isActive = true
+      separator.heightAnchor.constraint(equalToConstant: 48).isActive = true
+      root = line([stack, separator, stats], gap: 11)
+      root.distribution = .fill
+    case .primary, .outbound:
+      fill(line([caption, space(), chevron]), in: stack)
+      stack.addArrangedSubview(space())
+      fill(title, in: stack)
+      fill(bar, in: stack)
+      fill(detail, in: stack)
+      root = stack
+    case .peer:
+      fill(line([caption, space(), route], gap: 2), in: stack)
+      stack.addArrangedSubview(space())
+      fill(line([name, space(), metric], gap: 2), in: stack)
+      fill(note, in: stack)
+      fill(footer, in: stack)
+      root = stack
+    case .compact:
+      fill(line([caption, space(), route], gap: 2), in: stack)
+      fill(title, in: stack)
+      root = stack
+    }
+    content = root
+    pin(root, to: self, x: style == .wide ? 14 : primary ? 12 : 9, y: style == .compact ? 5 : 9)
+  }
+
+  func showName(_ text: String, node: Bool = false) {
+    region.showName(text, node: node, in: name)
+  }
+
+  func showAddress(_ ip: String?, copyAction: @escaping (String) -> Void) {
+    footer.isHidden = ip == nil
+    address.stringValue = ip ?? ""
+    copy.toolTip = ip.map { localized("Copy") + " " + $0 }
+    copy.setAccessibilityLabel(copy.toolTip)
+    copy.run = ip.map { value in { copyAction(value) } }
+  }
+
+  func action(help: String, _ run: @escaping () -> Void) {
+    button.toolTip = help
     toolTip = help
-    setAccessibilityLabel([caption, name, detail].joined(separator: " · "))
-    run = action
+    button.setAccessibilityLabel([caption.stringValue, name.stringValue, help].joined(separator: " · "))
+    button.run = run
+  }
+
+  // The copy control and the card action are independent mouse and keyboard targets.
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let hit = super.hitTest(point) else { return nil }
+    return hit as? NSButton ?? button
   }
   override func draw(_ dirtyRect: NSRect) {
     let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.6, dy: 0.6), xRadius: 13, yRadius: 13)
-    Ink.tile.setFill()
+    (dim ? Ink.tile.withAlphaComponent(0.34) : Ink.tile).setFill()
     path.fill()
     if let tone {
-      NSGradient(starting: tone.withAlphaComponent(0.26), ending: tone.withAlphaComponent(0.07))?.draw(in: path, angle: -30)
+      NSGradient(starting: tone.withAlphaComponent(0.24), ending: tone.withAlphaComponent(0.06))?.draw(in: path, angle: -30)
     }
-    (tone?.withAlphaComponent(0.42) ?? Ink.hair).setStroke()
-    path.lineWidth = 0.7
+    (tone?.withAlphaComponent(0.4) ?? Ink.hair).setStroke()
+    if dim { path.setLineDash([3, 2], count: 2, phase: 0) }
+    path.lineWidth = 0.75
     path.stroke()
-    super.draw(dirtyRect)
   }
 }
 
@@ -424,7 +548,11 @@ private final class RouteTile: FlatButton {
   private var trail: [Page] = [.home]
   private var currentPage: Page { trail.last! }
   private let tabs = SegmentTrack(equal: true), quick = SegmentTrack(equal: true)
-  private let hero = RouteTile(hero: true), secondary = RouteTile(hero: false), tail = RouteTile(hero: false)
+  private let hero = RouteTile(), secondary = RouteTile(), tail = RouteTile()
+  private let cards = line(gap: 7), side = column(6)
+  private lazy var cardsHeight = cards.heightAnchor.constraint(equalToConstant: 86)
+  private var heroWidth: NSLayoutConstraint?
+  private let peerOptions = column(6)
   private let stateLabel = label("", size: 10, weight: .medium)
   private let strip = Surface(Ink.tile, 11), choiceList = column(3)
   private let search = NSSearchField(), pause = FlatButton("", symbol: "pause", help: localized("Pause list"))
@@ -537,6 +665,11 @@ private final class RouteTile: FlatButton {
     footer = line([copy, reload, space(), settings, quit], gap: 2)
     fill(footer, in: outer)
 
+    cardsHeight.isActive = true
+    cards.distribution = .fill
+    cards.addArrangedSubview(hero)
+    hero.heightAnchor.constraint(equalTo: cards.heightAnchor).isActive = true
+    side.distribution = .fillEqually
     status.textColor = Ink.muted
     fill(status, in: outer)
     buildPage()
@@ -607,15 +740,6 @@ private final class RouteTile: FlatButton {
     expanded = nil
     query = ""
     search.stringValue = ""
-    let activeTab: String
-    switch currentPage {
-    case .connections: activeTab = "connections"
-    case .group, .groups: activeTab = "nodes"
-    case .peers: activeTab = "peers"
-    default: activeTab = "home"
-    }
-    tabs.update([("home", localized("Overview")), ("connections", localized("Connections")),
-      ("nodes", localized("Nodes")), ("peers", "Tailnet")], selected: activeTab) { [weak self] in self?.changeTab($0) }
     let settings = currentPage == .settings
     let details: Bool
     if case .nodeInfo = currentPage { details = true } else { details = false }
@@ -628,14 +752,6 @@ private final class RouteTile: FlatButton {
     footer.isHidden = settings
     switch currentPage {
     case .home:
-      let side = column(6)
-      fill(secondary, in: side)
-      fill(tail, in: side)
-      let cards = line([hero, side], gap: 7)
-      cards.distribution = .fill
-      hero.widthAnchor.constraint(equalTo: cards.widthAnchor, multiplier: 0.55).isActive = true
-      side.trailingAnchor.constraint(equalTo: cards.trailingAnchor).isActive = true
-      hero.heightAnchor.constraint(equalTo: side.heightAnchor).isActive = true
       fill(cards, in: body)
       fill(quick, in: body)
       fill(strip, in: body)
@@ -654,6 +770,18 @@ private final class RouteTile: FlatButton {
       secondaryTitle.stringValue = localized("Settings")
       buildSettings()
     }
+  }
+  private func updateTabs() {
+    let activeTab: String
+    switch currentPage {
+    case .connections: activeTab = "connections"
+    case .group, .groups: activeTab = "nodes"
+    case .peers: activeTab = "peers"
+    default: activeTab = "home"
+    }
+    var items = [("home", localized("Overview")), ("connections", localized("Connections")), ("nodes", localized("Nodes"))]
+    if monitor.hasTailscale { items.append(("peers", "Tailnet")) }
+    tabs.update(items, selected: activeTab) { [weak self] in self?.changeTab($0) }
   }
   private func addSearch(_ key: String) {
     search.placeholderString = localized(key)
@@ -737,6 +865,15 @@ private final class RouteTile: FlatButton {
   }
   func refresh(_ change: Monitor.Change = .all) {
     guard isViewLoaded else { return }
+    if change == .all {
+      if !monitor.hasTailscale && trail.contains(.peers) {
+        let previous = currentPage
+        trail.removeAll { $0 == .peers }
+        if previous != currentPage { buildPage() }
+      }
+      updateTabs()
+      peerOptions.isHidden = !monitor.hasTailscale
+    }
     if change == .connections && currentPage != .home && currentPage != .connections { return }
     if change == .all || change == .traffic {
       if currentPage == .home {
@@ -756,8 +893,8 @@ private final class RouteTile: FlatButton {
     switch currentPage {
     case .home:
       if routes { refreshOutbounds() }
-      if peers { refreshPeerTile() }
-      if connections { refreshRecent() }
+      if monitor.hasTailscale && (peers || routes) { refreshPeerTile() }
+      if connections || (routes && displayedFilter.isEmpty) { refreshRecent() }
     case .connections where connections: refreshRecent()
     case .group where routes, .groups where routes: refreshChoices()
     case .peers where peers: refreshChoices()
@@ -832,10 +969,37 @@ private final class RouteTile: FlatButton {
       help: ([tag] + path).joined(separator: " → ")
     ) { [weak self] in self?.navigate(.group(tag)) }
   }
+  private func layoutOutbounds(secondaryGroup: String?) {
+    var tiles: [RouteTile] = []
+    if secondaryGroup != nil { tiles.append(secondary) }
+    if monitor.hasTailscale { tiles.append(tail) }
+    hero.arrange(tiles.isEmpty ? .wide : .primary)
+    guard side.arrangedSubviews != tiles else { return }
+    cardsHeight.constant = tiles.isEmpty ? 86 : 100
+    displayedFilter = ""
+    if secondaryGroup != nil { secondary.arrange(tiles.count == 2 ? .compact : .outbound) }
+    if monitor.hasTailscale { tail.arrange(tiles.count == 2 ? .compact : .peer) }
+    heroWidth?.isActive = false
+    clear(side)
+    if tiles.isEmpty {
+      side.removeFromSuperview()
+    } else {
+      if side.superview == nil {
+        cards.addArrangedSubview(side)
+        hero.heightAnchor.constraint(equalTo: side.heightAnchor).isActive = true
+      }
+      for tile in tiles { fill(tile, in: side) }
+      let share: CGFloat = tiles == [tail] ? 0.54 : 0.55
+      heroWidth = hero.widthAnchor.constraint(equalTo: cards.widthAnchor, multiplier: share, constant: -cards.spacing * share)
+      heroWidth?.isActive = true
+    }
+  }
   private func refreshOutbounds() {
     let mode = monitor.config?.mode?.lowercased()
     let groups = monitor.primaryOutbounds
-    let primary = mode == "global" && monitor.proxies["GLOBAL"]?.type.lowercased() == "selector" ? "GLOBAL" : groups.first
+    let secondaryGroup = groups.dropFirst().first
+    layoutOutbounds(secondaryGroup: secondaryGroup)
+    let primary = groups.first
     let path = primary.map { [$0] + selectedPath(from: $0, in: monitor.proxies) } ?? []
     let leaf = path.last, latency = leaf.flatMap { monitor.proxies[$0]?.delay }
     let auto = path.contains { monitor.proxies[$0]?.type.lowercased() == "urltest" }
@@ -844,21 +1008,46 @@ private final class RouteTile: FlatButton {
     hero.tone = direct ? nil : primary == nil ? Ink.warning : mode == "global" ? Ink.purple : Ink.accent
     hero.bar.color = hero.tone ?? Ink.accent
     hero.bar.delay = direct ? nil : latency
-    hero.display(caption, direct ? localized("Direct") : leaf ?? localized("Controller unavailable"),
-      direct ? localized("Direct routing") : latency.map { "\($0) ms  ·  " + (primary ?? "") } ?? primary ?? monitor.apiStatus,
-      help: path.isEmpty ? monitor.apiStatus : path.joined(separator: " → ")) { [weak self] in
-        self?.navigate(primary.map(Page.group) ?? .settings)
-      }
-    hero.isEnabled = !direct
+    let pathText = path.joined(separator: " → ")
+    hero.caption.stringValue = caption
+    hero.showName(direct ? localized("Direct") : leaf ?? localized("Controller unavailable"), node: !direct && leaf != nil)
+    hero.button.isEnabled = !direct
     hero.chevron.isHidden = direct
-    let v6 = groups.dropFirst().first
-    let v6Path = v6.map { [$0] + selectedPath(from: $0, in: monitor.proxies) } ?? []
-    let delay = v6Path.last.flatMap { monitor.proxies[$0]?.latency }
-    let v6Name = v6Path.last.map { $0.hasPrefix("IPv6 · ") ? String($0.dropFirst(7)) : $0 }
-    secondary.display(v6 ?? "IPv6", v6Name ?? localized("Unavailable"),
-      delay ?? "", help: v6Path.joined(separator: " → ")) { [weak self] in
-        self?.navigate(v6.map(Page.group) ?? .groups)
+    hero.bar.isHidden = direct || latency == nil
+    if hero.style == .wide {
+      hero.detail.stringValue = direct ? localized("Direct routing") : pathText
+      let interface = direct ? primaryInterfaceName() : nil
+      hero.metric.stringValue = direct ? interface ?? "" : latency.map(String.init) ?? "—"
+      if !direct, let latency {
+        let value = NSMutableAttributedString(string: String(latency), attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 20, weight: .bold)])
+        value.append(NSAttributedString(string: " ms", attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium), .foregroundColor: Ink.muted]))
+        hero.metric.attributedStringValue = value
       }
+      hero.note.stringValue = direct ? (interface == nil ? "" : localized("System interface"))
+        : latency.map { localized($0 < 80 ? "Low latency" : "Reachable") } ?? localized("Not measured")
+      hero.note.textColor = !direct && latency != nil ? Ink.green : Ink.muted
+    } else {
+      hero.detail.stringValue = direct ? localized("Direct routing") : [latency.map { "\($0) ms" }, primary].compactMap { $0 }.joined(separator: "  ·  ")
+    }
+    hero.action(help: direct ? localized("Direct routing") : path.isEmpty ? monitor.apiStatus : pathText) { [weak self] in
+      self?.navigate(primary.map(Page.group) ?? .settings)
+    }
+    if let group = secondaryGroup {
+      let path = [group] + selectedPath(from: group, in: monitor.proxies)
+      let leaf = path.last ?? group
+      let node = monitor.proxies[leaf]
+      let name = leaf.hasPrefix("IPv6 · ") ? String(leaf.dropFirst("IPv6 · ".count)) : leaf
+      secondary.caption.stringValue = group
+      secondary.showName(name, node: true)
+      secondary.route.stringValue = node?.latency ?? ""
+      let automatic = path.contains { monitor.proxies[$0]?.type.lowercased() == "urltest" }
+      let method = automatic ? localized("Automatic") : monitor.proxies[group]?.type.lowercased() == "selector" ? localized("Manual") : monitor.proxies[group]?.type
+      secondary.detail.stringValue = [node?.latency, method].compactMap { $0 }.joined(separator: "  ·  ")
+      secondary.bar.color = Ink.green
+      secondary.bar.delay = node?.delay
+      secondary.bar.isHidden = node?.delay == nil
+      secondary.action(help: path.joined(separator: " → ")) { [weak self] in self?.navigate(.group(group)) }
+    }
     let options = primary.flatMap { monitor.proxies[$0] }
     quick.isHidden = direct || options?.type.lowercased() != "selector"
     let items = quickNodes(options?.all ?? [], selected: options?.now)
@@ -868,15 +1057,28 @@ private final class RouteTile: FlatButton {
   }
   private func refreshPeerTile() {
     let id = monitor.peerID, peer = id.flatMap { monitor.peers.items[$0] }
-    let probe = peer?.Online == false ? nil : id.flatMap { monitor.probeResults[$0] }
-    let failed = id.map { monitor.failedProbes.contains($0) } ?? false
-    let peerName = peer?.HostName ?? monitor.peerStatus
-    tail.display("Tailscale", peerName, peer?.Online == false ? localized("Offline") : failed ? localized("Probe failed") : probe?.displayRoute ?? "—",
-      help: [peerName, probe?.displayRoute, probe?.latency, probe?.time.formatted()].compactMap { $0 }.joined(separator: " · ")) {
-        [weak self] in self?.navigate(.peers)
-      }
-    if let probe, !failed { tail.name.stringValue = peerName + "  ·  " + probe.latency }
-    tail.tone = probe?.isDERP == true && !failed ? Ink.warning : nil
+    let sample = id.flatMap { monitor.probes[$0] }
+    let result = peer?.Online == false ? nil : sample?.result
+    let peerName = peer?.HostName ?? peer?.dnsLabel ?? peer?.TailscaleIPs?.first ?? monitor.peerStatus
+    let tall = tail.style == .peer
+    let route = peer?.Online == false ? localized("Offline") : result?.displayRoute ?? (sample == nil ? "" : localized("Probe failed"))
+    tail.caption.stringValue = "Tailscale"
+    tail.route.stringValue = route
+    tail.dim = monitor.peers.backend != "Running" || peer?.Online == false
+    let color: NSColor? = result?.isDERP == true ? Ink.warning : route == localized("Direct") ? Ink.green : nil
+    tail.tone = tall || result?.isDERP == true ? color : nil
+    tail.route.tint = tail.tone
+    tail.showName(tall ? peerName : [peerName, result?.latency].compactMap { $0 }.joined(separator: "  ·  "))
+    tail.name.textColor = tail.dim ? Ink.tileText : .labelColor
+    tail.metric.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+    tail.metric.stringValue = result?.latency ?? ""
+    tail.metric.textColor = color ?? Ink.muted
+    tail.note.stringValue = peer?.PrimaryRoutes?.first ?? ""
+    tail.note.isHidden = tail.note.stringValue.isEmpty
+    if tall { tail.showAddress(peer?.TailscaleIPs?.first) { [weak self] in self?.copyValue($0) } }
+    tail.action(help: [peerName, route, result?.latency, result?.time.formatted()].compactMap { $0 }.joined(separator: " · ")) {
+      [weak self] in self?.navigate(.peers)
+    }
   }
   private enum Entry {
     case flow(FlowRow)
@@ -958,7 +1160,7 @@ private final class RouteTile: FlatButton {
     let freezeHover = defaults.object(forKey: "hoverFreeze") as? Bool ?? true
     if displayedFilter == filter, hovering, freezeHover { return }
     displayedFilter = filter
-    let cap = currentPage == .home ? 6 : 120
+    let cap = currentPage == .home ? (hero.style == .wide ? 6 : 5) : 120
     let onlyActive = frozen == nil && defaults.object(forKey: "keepClosed") as? Bool == false
     let mergeApps = self.mergeApps
     func matches(_ entry: Entry) -> Bool {
@@ -1122,9 +1324,10 @@ private final class RouteTile: FlatButton {
           group.addArrangedSubview(label(localized("Last seen %@", seen.formatted(date: .abbreviated, time: .shortened)), size: 10))
         }
         if let routes = peer.PrimaryRoutes, !routes.isEmpty { fill(label(routes.joined(separator: ", "), size: 11), in: group) }
-        let result = monitor.probeResults[id]
-        let caption = monitor.probingPeer == id ? localized("Probing…") : monitor.failedProbes.contains(id) ? localized("Probe failed")
-          : result.map { [$0.displayRoute, $0.latency, $0.time.formatted(date: .omitted, time: .standard)].joined(separator: "  ·  ") } ?? localized("Awaiting probe")
+        let sample = monitor.probes[id]
+        let caption = monitor.probingPeer == id ? localized("Probing…")
+          : sample?.result.map { [$0.displayRoute, $0.latency, $0.time.formatted(date: .omitted, time: .standard)].joined(separator: "  ·  ") }
+            ?? localized(sample == nil ? "Awaiting probe" : "Probe failed")
         if peer.Online != false { group.addArrangedSubview(heading(caption)) }
         fill(boxed(group), in: choiceList)
       }
@@ -1133,39 +1336,51 @@ private final class RouteTile: FlatButton {
   }
   private func copyButton(_ value: String) -> NSButton {
     FlatButton("", symbol: "doc.on.doc", help: localized("Copy") + " " + value) { [weak self] in
-      let pb = NSPasteboard.general
-      pb.clearContents()
-      if pb.setString(value, forType: .string) { self?.tell(localized("Copied")) }
+      self?.copyValue(value)
     }
+  }
+  private func copyValue(_ value: String) {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    if pb.setString(value, forType: .string) { tell(localized("Copied")) }
   }
   private func buildSettings() {
     let appearance = column(7)
-    func choices(_ title: String, _ key: String, _ items: [(String, String)]) {
+    func checkbox(_ key: String, _ title: String, default initial: Bool, in stack: NSStackView) {
+      let box = NSButton(checkboxWithTitle: localized(title), target: self, action: #selector(togglePreference(_:)))
+      box.identifier = .init(key)
+      box.state = (defaults.object(forKey: key) as? Bool ?? initial) ? .on : .off
+      stack.addArrangedSubview(box)
+    }
+    func choices(_ title: String, _ key: String, _ items: [(String, String)], in stack: NSStackView) {
       let track = SegmentTrack(equal: true)
-      appearance.addArrangedSubview(heading(localized(title)))
-      fill(track, in: appearance)
+      stack.addArrangedSubview(heading(localized(title)))
+      fill(track, in: stack)
       updatePreferenceTrack(track, items: items, key: key)
     }
-    choices("Appearance", "panelAppearance", [("system", "System"), ("light", "Light"), ("dark", "Dark")])
-    choices("Accent", "panelAccent", [("system", "System"), ("emerald", "Emerald"), ("peach", "Peach"), ("indigo", "Indigo")])
-    choices("Menu bar", "menuStyle", [("dual", "Upload / download"), ("node", "Node and latency"), ("icon", "Icon")])
-    choices("Peer probe", "probeCadence", [("5", "5 min"), ("15", "15 min"), ("manual", "Manual")])
+    choices("Appearance", "panelAppearance", [("system", "System"), ("light", "Light"), ("dark", "Dark")], in: appearance)
+    choices("Accent", "panelAccent", [("system", "System"), ("emerald", "Emerald"), ("peach", "Peach"), ("indigo", "Indigo")], in: appearance)
+    choices("Menu bar", "menuStyle", [("dual", "Upload / download"), ("node", "Node and latency"), ("icon", "Icon")], in: appearance)
     fill(boxed(appearance), in: body)
     let options = column(4)
     for (key, title) in [("dimIdle", "Dim idle speeds"), ("hoverFreeze", "Freeze list on hover"),
       ("keepClosed", "Keep closed connections for 45 s"), ("mergeApps", "Group processes by app"),
-      ("hideIdle", "Only show the icon when idle"), ("mergePeers", "Include standalone Tailscale (estimate)")] {
-      let box = NSButton(checkboxWithTitle: localized(title), target: self, action: #selector(togglePreference(_:)))
-      box.identifier = .init(key)
-      let initial = key != "hideIdle" && key != "mergePeers"
-      box.state = (defaults.object(forKey: key) as? Bool ?? initial) ? .on : .off
-      options.addArrangedSubview(box)
+      ("hideIdle", "Only show the icon when idle")] {
+      checkbox(key, title, default: key != "hideIdle", in: options)
     }
     let login = NSButton(checkboxWithTitle: localized("Launch at login"), target: self, action: #selector(toggleLogin(_:)))
     let loginState = SMAppService.mainApp.status
     login.state = loginState == .enabled ? .on : loginState == .requiresApproval ? .mixed : .off
     options.addArrangedSubview(login)
     fill(boxed(options), in: body)
+    let tailSettings = column(6)
+    checkbox("autoDetectTailscale", "Automatically detect Tailscale", default: true, in: tailSettings)
+    clear(peerOptions)
+    choices("Peer probe", "probeCadence", [("5", "5 min"), ("15", "15 min"), ("manual", "Manual")], in: peerOptions)
+    checkbox("mergePeers", "Include standalone Tailscale (estimate)", default: false, in: peerOptions)
+    fill(peerOptions, in: tailSettings)
+    peerOptions.isHidden = !monitor.hasTailscale
+    fill(boxed(tailSettings), in: body)
     let api = column(6)
     api.addArrangedSubview(heading("Clash API"))
     api.addArrangedSubview(apiState)
@@ -1202,8 +1417,8 @@ private final class RouteTile: FlatButton {
   }
   @objc private func togglePreference(_ box: NSButton) {
     guard let key = box.identifier?.rawValue else { return }
-    if key == "mergePeers" { monitor.setMerged(box.state == .on); return }
     defaults.set(box.state == .on, forKey: key)
+    if key == "autoDetectTailscale" || key == "mergePeers" { monitor.syncPeerSampling() }
     monitor.onChange(.all)
   }
   @objc private func toggleLogin(_ box: NSButton) {

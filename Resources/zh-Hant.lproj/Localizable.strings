@@ -16,18 +16,14 @@
 "Invalid controller address" = "控制器位址無效";
 "Local Clash API port" = "本機 Clash API 連接埠";
 "No connections" = "目前沒有連線";
-"No response from peer" = "未收到對端回應";
 "Peers counted separately" = "對端另計";
 "Sampling…" = "正在取樣";
 "Save" = "儲存";
 "Settings" = "設定";
-"Standalone Tailscale is unavailable" = "獨立 Tailscale 尚未就緒";
 "Standalone client unavailable" = "獨立用戶端無法使用";
 "Switching nodes…" = "正在切換節點…";
-"Tailscale client not found" = "找不到 Tailscale 用戶端";
 "Testing URL latency…" = "正在測試 URL 延遲…";
 "Unknown destination" = "未知目的地";
-"Unknown probe path" = "探測路徑未知";
 "Waiting for data" = "等候讀取";
 "sing-box traffic" = "sing-box 處理的流量";
 "sing-box traffic · 3 s average" = "sing-box 處理的流量 · 3 秒平均";
@@ -89,7 +85,6 @@
 "Client" = "行程";
 "Controller unavailable" = "控制器未連線";
 "Direct routing" = "直連模式";
-"Unavailable" = "未提供";
 "No matching nodes" = "沒有符合的節點";
 "This Mac" = "這台 Mac";
 "Show peer in overview" = "在概覽中顯示此裝置";
@@ -129,3 +124,9 @@
 "Select All" = "全選";
 "Latency" = "延遲";
 "Saved" = "已儲存";
+"Automatically detect Tailscale" = "自動偵測 Tailscale";
+"No peers" = "沒有對端裝置";
+"Low latency" = "順暢";
+"Reachable" = "可用";
+"Not measured" = "尚未測速";
+"System interface" = "系統主要介面";

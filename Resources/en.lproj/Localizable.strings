@@ -16,18 +16,14 @@
 "Invalid controller address" = "Invalid controller address";
 "Local Clash API port" = "Local Clash API port";
 "No connections" = "No connections";
-"No response from peer" = "No response from peer";
 "Peers counted separately" = "Peers counted separately";
 "Sampling…" = "Sampling…";
 "Save" = "Save";
 "Settings" = "Settings";
-"Standalone Tailscale is unavailable" = "Standalone Tailscale is unavailable";
 "Standalone client unavailable" = "Standalone client unavailable";
 "Switching nodes…" = "Switching nodes…";
-"Tailscale client not found" = "Tailscale client not found";
 "Testing URL latency…" = "Testing URL latency…";
 "Unknown destination" = "Unknown destination";
-"Unknown probe path" = "Unknown probe path";
 "Waiting for data" = "Waiting for data";
 "sing-box traffic" = "sing-box traffic";
 "sing-box traffic · 3 s average" = "sing-box traffic · 3 s average";
@@ -89,7 +85,6 @@
 "Client" = "Client";
 "Controller unavailable" = "Controller unavailable";
 "Direct routing" = "Direct routing";
-"Unavailable" = "Unavailable";
 "No matching nodes" = "No matching nodes";
 "This Mac" = "This Mac";
 "Show peer in overview" = "Show peer in overview";
@@ -129,3 +124,9 @@
 "Select All" = "Select All";
 "Latency" = "Latency";
 "Saved" = "Saved";
+"Automatically detect Tailscale" = "Automatically detect Tailscale";
+"No peers" = "No peers";
+"Low latency" = "Low latency";
+"Reachable" = "Reachable";
+"Not measured" = "Not measured";
+"System interface" = "System interface";

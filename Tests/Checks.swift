@@ -2,7 +2,8 @@ import AppKit
 import Foundation
 
 private final class ControllerFixture: URLProtocol {
-  private static var mode = "Rule", choice = "Auto"
+  private static var mode = CommandLine.arguments.contains("--global") ? "Global" : CommandLine.arguments.contains("--direct") ? "Direct" : "Rule"
+  private static var choice = "Auto"
   private static let lock = NSLock()
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -26,19 +27,26 @@ private final class ControllerFixture: URLProtocol {
     var status = 200
     let response: [String: Any]
     switch (request.httpMethod, url.path) {
-    case ("GET", "/configs"): response = ["mode": Self.mode, "mode-list": ["Rule", "Direct"]]
+    case ("GET", "/configs"): response = ["mode": Self.mode, "mode-list": CommandLine.arguments.contains("--global") ? ["Rule", "Global", "Direct"] : ["Rule", "Direct"]]
     case ("GET", "/proxies"):
-      response = [
-        "proxies": [
+      var proxies: [String: Any] = [
           "GLOBAL": ["type": "Fallback", "all": ["Proxy"], "now": "Proxy"],
           "Proxy": ["type": "Selector", "all": ["Auto", "jp"], "now": Self.choice],
           "Auto": ["type": "URLTest", "all": ["hk"], "now": "hk"],
-          "IPv6": ["type": "URLTest", "all": ["jp"], "now": "jp"], "hk": ["type": "Trojan"],
-          "jp": ["type": "Trojan"],
-        ]
+          "IPv6": ["type": "URLTest", "all": ["jp"], "now": "jp"], "hk": ["type": "Trojan", "history": [["delay": 38]]],
+          "jp": ["type": "Trojan", "history": [["delay": 62]]],
       ]
-    case ("PATCH", "/configs") where fields["mode"] == "Direct":
-      Self.mode = "Direct"
+      if CommandLine.arguments.contains("--global") {
+        proxies["GLOBAL"] = ["type": "Selector", "all": ["Proxy", "jp"], "now": "jp"]
+      }
+      if CommandLine.arguments.contains("--single") { proxies.removeValue(forKey: "IPv6") }
+      if CommandLine.arguments.contains("--other-group") {
+        proxies.removeValue(forKey: "IPv6")
+        proxies["Work"] = ["type": "Selector", "all": ["jp"], "now": "jp"]
+      }
+      response = ["proxies": proxies]
+    case ("PATCH", "/configs") where ["Rule", "Direct"].contains(fields["mode"] ?? ""):
+      Self.mode = fields["mode"]!
       response = [:]
     case ("PUT", "/proxies/Proxy") where fields["name"] == "jp":
       Self.choice = "jp"
@@ -74,7 +82,42 @@ private final class ControllerFixture: URLProtocol {
       _ = NSApplication.shared
       let session = URLSessionConfiguration.ephemeral
       session.protocolClasses = [ControllerFixture.self]
-      let monitor = Monitor(key: "", configuration: session)
+      let args = CommandLine.arguments
+      let tailState = args.firstIndex(of: "--tail-state").map { args[$0 + 1] }
+      let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      defer { try? FileManager.default.removeItem(at: directory) }
+      let executable = directory.appendingPathComponent("tailscale")
+      let calls = directory.appendingPathComponent("calls")
+      let statusFile = directory.appendingPathComponent("status.json")
+      let state = tailState ?? "Running"
+      precondition(["missing", "Stopped", "NeedsLogin", "Running"].contains(state))
+      if state != "missing" {
+        let fixture = """
+          #!/bin/sh
+          echo "$1" >> "$(dirname "$0")/calls"
+          if [ "$1" = ping ]; then
+            echo 'pong from router (100.64.0.2) via \(args.contains("--derp") ? "DERP(hkg)" : "192.0.2.1:41641") in 4ms'
+            exit 0
+          fi
+          cat "$(dirname "$0")/status.json"
+          exit \(state == "Running" ? 0 : 1)
+          """
+        let status = #"{"BackendState":"\#(state)","Peer":{"remote":{"HostName":"router","Online":true,"TailscaleIPs":["100.64.0.2"],"PrimaryRoutes":["192.168.0.0/24"]}}}"#
+        try status.write(to: statusFile, atomically: true, encoding: .utf8)
+        try fixture.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+      }
+      let defaults = UserDefaults.standard
+      let previous = ["mergePeers", "autoDetectTailscale"].map { ($0, defaults.object(forKey: $0)) }
+      defer { for (key, value) in previous { defaults.set(value, forKey: key) } }
+      defaults.set(true, forKey: "autoDetectTailscale")
+      defaults.set(false, forKey: "mergePeers")
+      let monitor = Monitor(key: "", configuration: session, locateTailscale: {
+        FileManager.default.isExecutableFile(atPath: executable.path) ? executable : nil
+      })
+      monitor.port = 1
+      monitor.syncPeerSampling()
       await monitor.loadRouting()
       let panel = Panel(monitor)
       monitor.onChange = { panel.refresh($0) }
@@ -103,6 +146,113 @@ private final class ControllerFixture: URLProtocol {
         if let b = root as? NSButton, matching(b) { return b }
         for child in root.subviews { if let b = findButton(child, matching: matching) { return b } }
         return nil
+      }
+      if let tailState {
+        func button(_ title: String) -> NSButton? { findButton(panel.view) { $0.title == title } }
+        func labels(_ root: NSView) -> [String] {
+          guard !root.isHidden else { return [] }
+          return [(root as? NSTextField)?.stringValue].compactMap { $0 } + root.subviews.flatMap(labels)
+        }
+        let installed = tailState != "missing"
+        precondition(!FileManager.default.fileExists(atPath: calls.path))
+        defaults.set(true, forKey: "mergePeers")
+        monitor.setOpen(true)
+        defer {
+          defaults.set(false, forKey: "mergePeers")
+          monitor.setOpen(false)
+        }
+        if installed {
+          for _ in 0..<150 where monitor.peers.backend != state {
+            try await Task.sleep(nanoseconds: 20_000_000)
+          }
+          precondition(monitor.peers.backend == state)
+        }
+        precondition(monitor.hasTailscale == installed && monitor.mergePeers == installed)
+        precondition((button("Tailnet") != nil) == installed)
+        let secondary = !args.contains("--single") && !args.contains("--global") && !args.contains("--direct")
+        let window = NSWindow(contentRect: .init(origin: .zero, size: panel.preferredContentSize),
+          styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = panel.view
+        panel.view.layoutSubtreeIfNeeded()
+        let global = args.contains("--global")
+        let path = global ? "GLOBAL → jp" : "Proxy → Auto → hk"
+        let hero = findButton(panel.view) {
+          $0.toolTip == (args.contains("--direct") ? localized("Direct routing") : path)
+        }!.superview!
+        if global { precondition(monitor.testableNodes() == ["jp"], "Global must only test its selected leaf") }
+        let cards = hero.superview as! NSStackView
+        let count = (installed ? 1 : 0) + (secondary ? 1 : 0)
+        let side = cards.arrangedSubviews.dropFirst().first as? NSStackView
+        precondition((side?.arrangedSubviews.count ?? 0) == count)
+        let width = hero.frame.width / (cards.bounds.width - (count == 0 ? 0 : cards.spacing))
+        let share = count == 0 ? 1.0 : installed && !secondary ? 0.54 : 0.55
+        precondition(abs(hero.frame.height - (count == 0 ? 86 : 100)) < 1)
+        precondition(abs(width - share) < 0.01, "Wrong hero width: \(width)")
+        if count == 0 && !args.contains("--direct") {
+          precondition(labels(hero).contains(global ? "62 ms" : "38 ms") && labels(hero).contains(path))
+        }
+        if let side {
+          precondition(abs(hero.frame.width + side.frame.width + cards.spacing - cards.bounds.width) < 1)
+          precondition(abs(hero.frame.height - side.frame.height) < 1, "Unequal card heights: \(hero.frame) / \(side.frame)")
+          if count == 2 { precondition(abs(side.arrangedSubviews[0].frame.height - side.arrangedSubviews[1].frame.height) < 1) }
+        }
+        if args.contains("--other-group") {
+          precondition(labels(panel.view).contains("Work") && !labels(panel.view).contains("IPv6"))
+        }
+        if tailState == "Running" {
+          precondition(labels(panel.view).contains(where: { $0.contains("router") }))
+          if let peer = monitor.peerID { monitor.probe(peer) }
+          for _ in 0..<100 where monitor.probingPeer != nil { try await Task.sleep(nanoseconds: 20_000_000) }
+          let route = args.contains("--derp") ? "DERP · HKG" : localized("Direct")
+          precondition(labels(side!).contains(route))
+          let ipCopy = findButton(panel.view) { $0.toolTip == localized("Copy") + " 100.64.0.2" }
+          precondition((ipCopy != nil) == !secondary)
+          if let ipCopy {
+            panel.view.layoutSubtreeIfNeeded()
+            let center = ipCopy.convert(NSPoint(x: ipCopy.bounds.midX, y: ipCopy.bounds.midY), to: panel.view.superview)
+            precondition(panel.view.hitTest(center) === ipCopy)
+            precondition(labels(side!).contains("192.168.0.0/24"))
+          }
+        }
+        if tailState == "Running" && secondary {
+          try #"{"BackendState":"Running","Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
+          for _ in 0..<100 where monitor.peerID != nil { try await Task.sleep(nanoseconds: 50_000_000) }
+          precondition(monitor.peerID == nil && monitor.probes.isEmpty && labels(panel.view).contains(localized("No peers")), "Removing the last peer must clear its probe and update the card")
+        }
+        if installed && tailState != "Running" {
+          precondition(labels(panel.view).contains(localized("Disconnected")))
+          precondition((try? String(contentsOf: calls, encoding: .utf8)) == "status\n")
+        }
+        if !installed { precondition(!FileManager.default.fileExists(atPath: calls.path)) }
+        if secondary {
+          func visibleSideCount() -> Int {
+            (cards.arrangedSubviews.dropFirst().first as? NSStackView)?.arrangedSubviews.count ?? 0
+          }
+          monitor.selectMode("Direct")
+          try await waitForAction(monitor)
+          precondition(visibleSideCount() == count - 1)
+          monitor.selectMode("Rule")
+          try await waitForAction(monitor)
+          precondition(visibleSideCount() == count)
+        }
+        button(localized("Settings"))!.performClick(nil)
+        let merge = localized("Include standalone Tailscale (estimate)")
+        precondition((button(merge) != nil) == installed)
+        precondition(labels(panel.view).contains(localized("Peer probe")) == installed)
+        let detect = button(localized("Automatically detect Tailscale"))!
+        detect.performClick(nil)
+        precondition(!monitor.hasTailscale && !monitor.mergePeers && button(merge) == nil)
+        detect.performClick(nil)
+        precondition(monitor.hasTailscale == installed && (button(merge) != nil) == installed)
+        precondition(panel.goBack())
+        if installed {
+          button("Tailnet")!.performClick(nil)
+          try FileManager.default.removeItem(at: executable)
+          monitor.refreshPanel()
+          precondition(button("Tailnet") == nil && button(localized("All connections")) != nil)
+        }
+        print("Verified", tailState, monitor.config?.mode ?? "", "with", count, "side cards")
+        return
       }
       func openProxy() {
         let row = findButton(panel.view) { $0.toolTip == "Proxy → Auto → hk" }
@@ -188,6 +338,7 @@ private final class ControllerFixture: URLProtocol {
     fixture.selectMode("Direct")
     try await waitForAction(fixture)
     precondition(fixture.config?.mode == "Direct" && fixture.actionStatus.isEmpty)
+    precondition(fixture.testableNodes().isEmpty, "Direct must not test the hidden proxy outbounds")
     var confirmed = false
     fixture.selectNode(group: "Proxy", node: "jp") { confirmed = true }
     try await waitForAction(fixture)

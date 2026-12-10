@@ -16,18 +16,14 @@
 "Invalid controller address" = "控制器地址无效";
 "Local Clash API port" = "本机 Clash API 端口";
 "No connections" = "暂无连接";
-"No response from peer" = "未收到对端响应";
 "Peers counted separately" = "对端另计";
 "Sampling…" = "正在采样";
 "Save" = "保存";
 "Settings" = "设置";
-"Standalone Tailscale is unavailable" = "独立 Tailscale 未就绪";
 "Standalone client unavailable" = "独立客户端不可用";
 "Switching nodes…" = "正在切换节点…";
-"Tailscale client not found" = "找不到 Tailscale 客户端";
 "Testing URL latency…" = "正在测试 URL 延迟…";
 "Unknown destination" = "未知目标";
-"Unknown probe path" = "探测路径未知";
 "Waiting for data" = "等待读取";
 "sing-box traffic" = "sing-box 经手流量";
 "sing-box traffic · 3 s average" = "sing-box 经手流量 · 3 秒均值";
@@ -89,7 +85,6 @@
 "Client" = "进程";
 "Controller unavailable" = "控制器未连接";
 "Direct routing" = "直连模式";
-"Unavailable" = "未提供";
 "No matching nodes" = "没有匹配的节点";
 "This Mac" = "这台 Mac";
 "Show peer in overview" = "在概览中显示此设备";
@@ -129,3 +124,9 @@
 "Select All" = "全选";
 "Latency" = "延迟";
 "Saved" = "已保存";
+"Automatically detect Tailscale" = "自动检测 Tailscale";
+"No peers" = "暂无对端设备";
+"Low latency" = "流畅";
+"Reachable" = "可用";
+"Not measured" = "未测速";
+"System interface" = "系统主接口";

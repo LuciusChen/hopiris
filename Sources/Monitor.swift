@@ -1,6 +1,16 @@
 import CFNetwork
 import Foundation
 import Security
+import SystemConfiguration
+
+func primaryInterfaceName() -> String? {
+  for family in ["IPv4", "IPv6"] {
+    let key = "State:/Network/Global/" + family
+    if let state = SCDynamicStoreCopyValue(nil, key as CFString) as? [String: Any],
+      let name = state[kSCDynamicStorePropNetPrimaryInterface as String] as? String { return name }
+  }
+  return nil
+}
 
 enum AccessKey {
   private static var base: [String: Any] {
@@ -44,24 +54,24 @@ final class TailCommand: @unchecked Sendable {
     cancelled = true
     if let p = process, p.isRunning { p.terminate() }
   }
-  func run(_ arguments: [String]) async throws -> Data {
+  static func locate() -> URL? {
+    let paths = [
+      "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+      NSHomeDirectory() + "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ]
+    let searchPath = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
+      .filter { $0.hasPrefix("/") }.map { String($0) + "/tailscale" }
+    return (paths + searchPath).first(where: FileManager.default.isExecutableFile(atPath:)).map { URL(fileURLWithPath: $0) }
+  }
+  func run(_ executable: URL, _ arguments: [String]) async throws -> Data {
     try await withTaskCancellationHandler(
       operation: {
         try await withCheckedThrowingContinuation { continuation in
           DispatchQueue.global(qos: .utility).async { [self] in
-            let paths = [
-              "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
-              "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-              NSHomeDirectory() + "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            ]
-            guard let path = paths.first(where: FileManager.default.isExecutableFile(atPath:))
-            else {
-              continuation.resume(throwing: Failure(localized("Tailscale client not found")))
-              return
-            }
             let p = Process()
             let pipe = Pipe()
-            p.executableURL = URL(fileURLWithPath: path)
+            p.executableURL = executable
             p.arguments = arguments
             p.standardOutput = pipe
             p.standardError = FileHandle.nullDevice
@@ -86,15 +96,9 @@ final class TailCommand: @unchecked Sendable {
             self.lock.lock()
             self.process = nil
             self.lock.unlock()
-            let hasProbe =
-              arguments.first == "ping"
-              && String(decoding: bytes, as: UTF8.self).contains("pong from")
-            if p.terminationStatus == 0 || hasProbe {
-              continuation.resume(returning: bytes)
-            } else {
-              continuation.resume(
-                throwing: Failure(localized("Standalone Tailscale is unavailable")))
-            }
+            // A stopped client can return status JSON with a nonzero exit, and a timed-out
+            // ping can still contain a pong. Each caller validates its own response.
+            continuation.resume(returning: bytes)
           }
         }
       }, onCancel: { self.cancel() })
@@ -152,7 +156,10 @@ struct TerminalProxy {
   var onChange: (Change) -> Void = { _ in }
   var port = UserDefaults.standard.integer(forKey: "port")
   var key: String
-  var mergePeers = UserDefaults.standard.bool(forKey: "mergePeers")
+  private let locateTailscale: () -> URL?
+  private var tailscaleURL: URL?
+  var hasTailscale: Bool { tailscaleURL != nil }
+  var mergePeers: Bool { hasTailscale && UserDefaults.standard.bool(forKey: "mergePeers") }
   private(set) var total: Rate?, history: [(TimeInterval, Rate)] = []
   private(set) var flows = Flows(), peers = Peers(), proxies: [String: Outbound] = [:]
   private(set) var config: ControllerConfig?
@@ -163,9 +170,8 @@ struct TerminalProxy {
   private var operation = Operation.idle
   var busy: Bool { operation == .switching }
   var testing: Bool { operation == .testing }
-  private var probeAttempts: [String: Date] = [:]
+  private(set) var probes: [String: (time: Date, result: ProbeResult?)] = [:]
   private(set) var probingPeer: String?
-  private(set) var failedProbes: Set<String> = []
   var preferredPeer: String? { UserDefaults.standard.string(forKey: "preferredPeer") }
   var peerID: String? {
     if let preferredPeer, peers.items[preferredPeer] != nil { return preferredPeer }
@@ -181,29 +187,28 @@ struct TerminalProxy {
     }
   }
   var outboundGroups: [String] {
-    let first = proxies["GLOBAL"]?.now
-    let groups = proxies.keys.filter { tag in tag != "GLOBAL" && proxies[tag]?.all != nil }.sorted()
-    // Auto-testing groups can be routed to directly, including IPv6 groups
-    // which are not editable selectors.
-    var result: [String] = []
-    if let first, proxies[first] != nil { result.append(first) }
-    let v6 =
-      groups.first { $0.caseInsensitiveCompare("IPv6") == .orderedSame }
-      ?? groups.first { $0.localizedCaseInsensitiveContains("ipv6") }
-    if let v6, !result.contains(v6) { result.append(v6) }
-    result += groups.filter { !result.contains($0) }
-    return result
+    let groups = proxies.keys.filter { $0 != "GLOBAL" && proxies[$0]?.all != nil }.sorted()
+    let selected = proxies["GLOBAL"]?.now
+    let first = selected.flatMap { groups.contains($0) ? $0 : nil }
+      ?? groups.first { proxies[$0]?.type.lowercased() == "selector" && !$0.localizedCaseInsensitiveContains("ipv6") }
+    guard let first else { return groups }
+    return [first] + groups.filter { $0 != first }
   }
   var primaryOutbounds: [String] {
-    let all = outboundGroups
-    guard let first = all.first else { return [] }
-    var result = [first]
-    if let next = all.dropFirst().first(where: { $0.localizedCaseInsensitiveContains("ipv6") })
-      ?? all.dropFirst().first(where: { proxies[$0]?.type.lowercased() == "selector" })
-    {
-      result.append(next)
+    let global = proxies["GLOBAL"]
+    let selected = global?.now.flatMap { proxies[$0] == nil ? nil : $0 }
+    switch config?.mode?.lowercased() {
+    case "direct": return []
+    case "global": return global?.type.lowercased() == "selector" ? ["GLOBAL"] : [selected ?? outboundGroups.first].compactMap { $0 }
+    default: break
     }
-    return result
+    let groups = outboundGroups
+    guard let first = groups.first else { return [selected].compactMap { $0 } }
+    let rest = groups.dropFirst()
+    let secondary = rest.first { $0.caseInsensitiveCompare("IPv6") == .orderedSame }
+      ?? rest.first { $0.localizedCaseInsensitiveContains("ipv6") }
+      ?? rest.first { proxies[$0]?.type.lowercased() == "selector" }
+    return [first, secondary].compactMap { $0 }
   }
   var hideIdle: Bool { UserDefaults.standard.bool(forKey: "hideIdle") }
   var terminalProxy: TerminalProxy? {
@@ -213,7 +218,6 @@ struct TerminalProxy {
   }
   private(set) var apiStatus = localized("Connecting…"), peerStatus = localized("Awaiting sample"),
     detailsStatus = localized("Waiting for data")
-  private(set) var probeResults: [String: ProbeResult] = [:]
   private(set) var actionStatus = ""
   private(set) var open = false
   private var trafficJob: Task<Void, Never>?, flowJob: Task<Void, Never>?,
@@ -221,13 +225,16 @@ struct TerminalProxy {
   private var peerJob: Task<Void, Never>?, probeJob: Task<Void, Never>?,
     actionJob: Task<Void, Never>?
   let session: URLSession
-  init(key: String? = nil, configuration: URLSessionConfiguration = .ephemeral) {
+  init(key: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
+       locateTailscale: @escaping () -> URL? = TailCommand.locate) {
+    self.locateTailscale = locateTailscale
     self.key = key ?? AccessKey.read()
     if port == 0 { port = 9090 }
     let config = configuration
     config.timeoutIntervalForRequest = 8
     config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]
     session = URLSession(configuration: config)
+    UserDefaults.standard.register(defaults: ["autoDetectTailscale": true])
   }
   private func request(_ parts: [String], ws: Bool = false, query: [URLQueryItem] = []) throws
     -> URLRequest
@@ -319,16 +326,11 @@ struct TerminalProxy {
     if !open { stopDetails() }
     events = []
     startLogs()
-    peerJob?.cancel()
-    peerJob = nil
     total = nil
     config = nil
     history = []
     proxies = [:]
-    peers = Peers()
-    probeResults = [:]
-    probeAttempts = [:]
-    failedProbes = []
+    syncPeerSampling()
     actionStatus = ""
     apiStatus = localized("Connecting…")
     onChange(.all)
@@ -386,7 +388,6 @@ struct TerminalProxy {
       }
     }
     if open { startDetails() } else { startRoutePolling() }
-    syncPeerSampling()
   }
   func setOpen(_ value: Bool) {
     guard open != value else { return }
@@ -398,41 +399,50 @@ struct TerminalProxy {
     syncPeerSampling()
     onChange(.all)
   }
-  func setMerged(_ value: Bool) {
-    mergePeers = value
-    UserDefaults.standard.set(value, forKey: "mergePeers")
-    syncPeerSampling()
-    onChange(.all)
-  }
-  private func syncPeerSampling() {
-    if !open && !mergePeers {
+  func syncPeerSampling() {
+    let executable = UserDefaults.standard.bool(forKey: "autoDetectTailscale") ? locateTailscale() : nil
+    let changed = executable != tailscaleURL
+    tailscaleURL = executable
+    let sample = executable != nil && (open || mergePeers)
+    if changed || !sample {
       peerJob?.cancel()
       peerJob = nil
       peers = Peers()
-      return
+      peerStatus = localized("Awaiting sample")
+      if changed { discardMissingProbes() }
     }
-    guard peerJob == nil else { return }
+    guard sample, let executable, peerJob == nil else { return }
     peerJob = Task {
       while !Task.isCancelled {
         let oldPeers = peers, oldStatus = peerStatus
         var seconds: UInt64 = open ? 3 : 10
         do {
-          let data = try await TailCommand().run(["status", "--json"])
+          let data = try await TailCommand().run(executable, ["status", "--json"])
           try Task.checkCancellation()
           let state = try JSONDecoder().decode(TailStatus.self, from: data)
           peers.ingest(state, at: ProcessInfo.processInfo.systemUptime)
-          peerStatus =
-            state.BackendState == "Running"
-            ? (peers.total == nil ? localized("Sampling…") : localized("Peers counted separately"))
-            : localized("Disconnected")
-          if state.BackendState != "Running" { seconds = 15 }
-          if let id = peerID { probeIfDue(id) }
+          if state.BackendState != "Running" {
+            peerStatus = localized("Disconnected")
+            seconds = 15
+          } else if peers.items.isEmpty {
+            peerStatus = localized("No peers")
+          } else {
+            peerStatus = peers.total == nil ? localized("Sampling…") : localized("Peers counted separately")
+          }
         } catch {
           if Task.isCancelled { return }
+          if !FileManager.default.isExecutableFile(atPath: executable.path) {
+            peerJob = nil
+            syncPeerSampling()
+            onChange(.all)
+            return
+          }
           seconds = 20
           peers = Peers()
           peerStatus = localized("Standalone client unavailable")
         }
+        discardMissingProbes()
+        if open, probingPeer == nil, let id = peerID { probeIfDue(id) }
         onChange(peerStatus == oldStatus && peers.sameDevices(as: oldPeers) ? .traffic : .peers)
         try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
       }
@@ -479,10 +489,7 @@ struct TerminalProxy {
       operation = .idle
       actionStatus = ""
     }
-    probeJob?.cancel()
-    probeJob = nil
-    if let probingPeer { probeAttempts.removeValue(forKey: probingPeer) }
-    probingPeer = nil
+    cancelProbe()
     flows = Flows()
     detailsStatus = localized("Waiting for data")
   }
@@ -521,33 +528,30 @@ struct TerminalProxy {
     proxies = updated
     onChange(.routes)
   }
+  private func cancelProbe() {
+    probeJob?.cancel()
+    probeJob = nil
+    probingPeer = nil
+  }
+  private func discardMissingProbes() {
+    for id in probes.keys where peers.items[id] == nil { probes.removeValue(forKey: id) }
+    if let id = probingPeer, peers.items[id] == nil { cancelProbe() }
+  }
   func probe(_ id: String) {
-    guard open, peers.items[id]?.Online != false, let ip = peers.items[id]?.TailscaleIPs?.first, isIPAddress(ip) else {
+    guard let executable = tailscaleURL, open, peers.items[id]?.Online != false, let ip = peers.items[id]?.TailscaleIPs?.first, isIPAddress(ip) else {
       return
     }
     probeJob?.cancel()
-    if let probingPeer { probeAttempts.removeValue(forKey: probingPeer) }
-    probeAttempts[id] = Date()
     probingPeer = id
     onChange(.peers)
     probeJob = Task {
-      do {
-        let data = try await TailCommand().run(["ping", "--c", "3", "--timeout", "2s", ip])
-        try Task.checkCancellation()
-        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
-        guard let last = lines.last(where: { $0.contains("pong from") }) else {
-          throw Failure(localized("No response from peer"))
-        }
-        guard let result = ProbeResult(line: String(last), at: Date()) else {
-          throw Failure(localized("Unknown probe path"))
-        }
-        probeResults[id] = result
-        failedProbes.remove(id)
-      } catch {
-        if Task.isCancelled { return }
-        failedProbes.insert(id)
-      }
+      let data = try? await TailCommand().run(executable, ["ping", "--c", "3", "--timeout", "2s", ip])
+      guard !Task.isCancelled else { return }
+      let now = Date()
+      let pong = data.flatMap { String(decoding: $0, as: UTF8.self).split(separator: "\n").last { $0.contains("pong from") } }
+      probes[id] = (now, pong.flatMap { ProbeResult(line: String($0), at: now) })
       probingPeer = nil
+      probeJob = nil
       onChange(.peers)
     }
   }
@@ -586,8 +590,8 @@ struct TerminalProxy {
     }
   }
   private func probeIfDue(_ id: String) {
-    guard open, let minutes = Double(UserDefaults.standard.string(forKey: "probeCadence") ?? "5"),
-      Date().timeIntervalSince(probeAttempts[id] ?? .distantPast) >= minutes * 60 else { return }
+    guard open, probingPeer != id, let minutes = Double(UserDefaults.standard.string(forKey: "probeCadence") ?? "5"),
+      Date().timeIntervalSince(probes[id]?.time ?? .distantPast) >= minutes * 60 else { return }
     probe(id)
   }
   func selectPeer(_ id: String) {
@@ -639,7 +643,7 @@ struct TerminalProxy {
     }
   }
   func testableNodes(in group: String? = nil) -> [String] {
-    let candidates = group.flatMap { proxies[$0]?.all } ?? primaryOutbounds
+    let candidates = group.map { proxies[$0]?.all ?? [] } ?? primaryOutbounds
     var seen = Set<String>()
     return candidates.compactMap { candidate in
       let tag = selectedPath(from: candidate, in: proxies).last ?? candidate
@@ -690,6 +694,7 @@ struct TerminalProxy {
   func refreshPanel() {
     guard open, !busy else { return }
     if total == nil { start(); return }
+    syncPeerSampling()
     startDetails()
     if let id = peerID { probe(id) }
     onChange(.all)

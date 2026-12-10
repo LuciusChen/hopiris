@@ -117,11 +117,12 @@ private struct MenuBarGraphic: Equatable {
       if change == .all { popover.appearance = panel.view.appearance }
     }
     guard change != .connections && change != .progress else { return }
+    let includePeers = monitor.mergePeers && monitor.peers.backend == "Running"
     let rate: Rate?
-    if monitor.mergePeers, let local = monitor.total, let peer = monitor.peers.total {
+    if includePeers, let local = monitor.total, let peer = monitor.peers.total {
       rate = local + peer
     } else {
-      rate = monitor.mergePeers ? nil : monitor.total
+      rate = includePeers ? nil : monitor.total
     }
     let style = UserDefaults.standard.string(forKey: "menuStyle") ?? "dual"
     var node: String?
@@ -134,7 +135,7 @@ private struct MenuBarGraphic: Equatable {
     }
     let next = MenuBarGraphic(
       up: rate.map { .init($0.up) }, down: rate.map { .init($0.down) },
-      estimated: monitor.mergePeers,
+      estimated: includePeers,
       iconOnly: style == "icon" || style == "dual" && monitor.hideIdle && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
       direct: monitor.config?.mode?.lowercased() == "direct", node: node,
       dimIdle: UserDefaults.standard.object(forKey: "dimIdle") as? Bool ?? true)
@@ -143,7 +144,7 @@ private struct MenuBarGraphic: Equatable {
       graphic = next
     }
     let scope =
-      monitor.mergePeers
+      includePeers
       ? localized("Estimated sing-box and Tailscale traffic") : localized("sing-box traffic")
     let readings =
       rate.map {
@@ -151,7 +152,7 @@ private struct MenuBarGraphic: Equatable {
       } ?? scope
     let status =
       readings + " · " + monitor.apiStatus
-      + (monitor.mergePeers ? " · Tailscale " + monitor.peerStatus : "")
+      + (includePeers ? " · Tailscale " + monitor.peerStatus : "")
     item.button?.toolTip = status
     item.button?.setAccessibilityLabel(status)
   }

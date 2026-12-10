@@ -26,10 +26,12 @@ If connections show destinations but no app names, check whether sing-box is col
 ## In the menu bar
 
 - **Traffic** shows upload above download, averaged over three seconds. The default counts traffic handled by sing-box. Independent Tailscale peer traffic is shown separately. Enabling the combined estimate marks the menu bar reading with ≈.
-- **Outbounds** shows the current mode and the chain from selector to node. Switch modes supported by your controller, pick a node in a manual selector, or test latency. Automatic groups show the node selected by sing-box.
+- **Outbounds** shows the current mode and the chain from selector to node. Switch modes supported by your controller, pick a node in a manual selector, or test latency. Automatic groups show the node selected by sing-box. A single outbound gets a full-width latency readout. With Tailscale, the peer card can show the route, subnet and a copyable IP. Direct and Global modes collapse the secondary outbound.
 - **Connections** shows recent destinations, applications when reported by the controller, and matched routing rules. Warnings and errors come from the controller log stream.
-- **Tailnet** shows devices from the optional standalone Tailscale client. Probe a peer to see the transport and latency, including the relay region when available.
+- **Tailnet** appears when Hopiris detects a standalone Tailscale client. Turn off automatic detection in Settings to hide it and stop sampling. Probe a peer to see the transport and latency, including the relay region when available.
 - **Copy proxy env** copies shell exports for your local HTTP, mixed, or SOCKS inbound.
+
+<img src="Artwork/adaptive-outbounds.png" width="760" alt="Native light and dark overview cards for four configurations: a single outbound, an outbound with Tailscale, two outbounds, and both outbounds with Tailscale. Sample data.">
 
 The interface follows the system appearance and preferred language (English, Simplified Chinese, or Traditional Chinese).
 

@@ -210,7 +210,7 @@ func selectedPath(from group: String, in proxies: [String: Outbound]) -> [String
   return []
 }
 
-private func flagCode(_ character: Character) -> String? {
+func flagCode(_ character: Character) -> String? {
   let scalars = character.unicodeScalars
   guard scalars.count == 2, scalars.allSatisfy({ (0x1F1E6...0x1F1FF).contains($0.value) }) else { return nil }
   return String(scalars.map { Character(UnicodeScalar($0.value - 0x1F1E6 + 65)!) })
