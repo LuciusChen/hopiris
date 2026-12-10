@@ -119,7 +119,6 @@
 "Group processes by app" = "Group processes by app";
 "Launch at login" = "Launch at login";
 "Allow Hopiris in Login Items" = "Allow Hopiris in Login Items";
-"Unknown app" = "Unknown app";
 "Client running" = "Client running";
 "Offline devices (%ld)" = "Offline devices (%ld)";
 "Last seen %@" = "Last seen %@";

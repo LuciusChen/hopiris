@@ -119,7 +119,6 @@
 "Group processes by app" = "依 App 合併子行程名稱";
 "Launch at login" = "登入時開啟";
 "Allow Hopiris in Login Items" = "請在系統登入項目中允許 Hopiris";
-"Unknown app" = "未識別的 App";
 "Client running" = "用戶端執行中";
 "Offline devices (%ld)" = "離線裝置（%ld）";
 "Last seen %@" = "上次上線 %@";

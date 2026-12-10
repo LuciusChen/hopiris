@@ -156,6 +156,17 @@ private final class ControllerFixture: URLProtocol {
     precondition(meta.appBundlePath == "/Applications/Example.app")
     let tool = try decode(Connection.Metadata.self, #"{"process":"/opt/local/bin/curl"}"#)
     precondition(tool.clientName(mergeBundle: true) == "curl" && tool.appBundlePath == nil)
+    func identity(_ host: String, process: String? = nil) -> (String, String, String) {
+      let metadata = Connection.Metadata(host: host, destinationIP: nil, destinationPort: "443", network: "tcp", process: process)
+      return Connection(id: "1", metadata: metadata, chains: [], download: 0, upload: 0, rule: nil, start: nil)
+        .rowIdentity(mergeApps: true)
+    }
+    let cloudKit = "API.apple-cloudkit.com."
+    precondition(identity(cloudKit) == ("CloudKit", cloudKit, "icloud"))
+    precondition(identity(cloudKit, process: "curl") == ("curl", cloudKit, "terminal"))
+    for other in ["notapple-cloudkit.com", "apple-cloudkit.com.example.org"] {
+      precondition(identity(other) == (other, "TCP · 443", "globe"))
+    }
     let session = URLSessionConfiguration.ephemeral
     session.protocolClasses = [ControllerFixture.self]
     let fixture = Monitor(key: "", configuration: session)

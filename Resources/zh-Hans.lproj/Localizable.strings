@@ -119,7 +119,6 @@
 "Group processes by app" = "按应用合并子进程名称";
 "Launch at login" = "登录时打开";
 "Allow Hopiris in Login Items" = "请在系统登录项中允许 Hopiris";
-"Unknown app" = "未识别应用";
 "Client running" = "客户端运行中";
 "Offline devices (%ld)" = "离线设备（%ld）";
 "Last seen %@" = "最后在线 %@";

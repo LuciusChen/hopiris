@@ -275,10 +275,27 @@ private final class DataRow {
   }
 }
 
+extension Connection {
+  func rowIdentity(mergeApps: Bool) -> (title: String, subtitle: String, symbol: String) {
+    let destination = host
+    if let client = metadata.clientName(mergeBundle: mergeApps) {
+      return (client, destination, metadata.appBundlePath == nil ? "terminal" : "app")
+    }
+    let dnsName = destination.lowercased()
+    let domain = dnsName.last == "." ? dnsName.dropLast() : dnsName[...]
+    if domain == "apple-cloudkit.com" || domain.hasSuffix(".apple-cloudkit.com") {
+      return ("CloudKit", destination, "icloud")
+    }
+    let transport = [metadata.network?.uppercased(), metadata.destinationPort]
+      .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    return (destination, transport, "globe")
+  }
+}
+
 private final class ConnectionRow {
   let button = FlatButton()
-  private let icon = NSImageView(), client = label("", size: 12, weight: .semibold)
-  private let host = label("", size: 10.5), exit = label("", size: 11, weight: .medium)
+  private let icon = NSImageView(), title = label("", size: 12, weight: .semibold)
+  private let subtitle = label("", size: 10.5), exit = label("", size: 11, weight: .medium)
   private let rate = label("", size: 10, numeric: true)
   private static let icons: NSCache<NSString, NSImage> = {
     let cache = NSCache<NSString, NSImage>()
@@ -287,12 +304,12 @@ private final class ConnectionRow {
   }()
   init() {
     let identity = column(0), outgoing = column(1)
-    identity.addArrangedSubview(client)
-    identity.addArrangedSubview(host)
+    identity.addArrangedSubview(title)
+    identity.addArrangedSubview(subtitle)
     outgoing.alignment = .trailing
     outgoing.addArrangedSubview(exit)
     outgoing.addArrangedSubview(rate)
-    host.textColor = Ink.muted
+    subtitle.textColor = Ink.muted
     rate.textColor = Ink.muted
     icon.imageScaling = .scaleProportionallyUpOrDown
     let stack = line([icon, identity, space(), outgoing], gap: 6)
@@ -303,11 +320,12 @@ private final class ConnectionRow {
       button.heightAnchor.constraint(equalToConstant: 34)
     ])
   }
-  func show(_ title: String, host: String, outbound: String, speed: String = "",
+  func show(_ title: String, subtitle: String, outbound: String, speed: String = "",
     bundle: String? = nil, fallback: String, warn: Bool = false, help: String,
     action: @escaping () -> Void) {
-    client.stringValue = title
-    self.host.stringValue = host
+    self.title.stringValue = title
+    self.subtitle.stringValue = subtitle
+    self.subtitle.isHidden = subtitle.isEmpty
     exit.stringValue = outbound
     exit.textColor = warn ? Ink.warning : .secondaryLabelColor
     rate.stringValue = speed
@@ -324,7 +342,7 @@ private final class ConnectionRow {
       if let image { Self.icons.setObject(image, forKey: key) }
     }
     icon.contentTintColor = icon.image?.isTemplate == true ? (warn ? Ink.warning : Ink.muted) : nil
-    button.setAccessibilityLabel([title, host, outbound, speed].filter { !$0.isEmpty }.joined(separator: " · "))
+    button.setAccessibilityLabel([title, subtitle, outbound, speed].filter { !$0.isEmpty }.joined(separator: " · "))
     button.toolTip = help
     button.run = action
   }
@@ -950,17 +968,15 @@ private func regionCode(_ tag: String) -> String? {
       switch entry {
       case .flow(let flow):
         let c = flow.connection
-        let host = c.host
         let chain = c.chains ?? []
-        let client = c.metadata.clientName(mergeBundle: mergeApps)
-        let source = c.metadata.processSource
-        row.show(client ?? localized("Unknown app"), host: host, outbound: chain.first ?? "—",
+        let identity = c.rowIdentity(mergeApps: mergeApps)
+        row.show(identity.title, subtitle: identity.subtitle, outbound: chain.first ?? "—",
           speed: currentPage == .connections ? speed(flow.rate.down + flow.rate.up) : "",
-          bundle: c.metadata.appBundlePath, fallback: source == nil ? "questionmark.app" : "terminal",
-          help: [source, host, chain.first].compactMap { $0 }.joined(separator: " · "), action: select)
+          bundle: c.metadata.appBundlePath, fallback: identity.symbol,
+          help: [c.metadata.processSource, c.target, chain.first].compactMap { $0 }.joined(separator: " · "), action: select)
         row.button.alphaValue = frozen == nil && !monitor.flows.isActive(flow.id) ? 0.65 : 1
       case .log(let e):
-        row.show(e.destination ?? e.summary, host: localized("Core log"), outbound: e.destination == nil ? e.severity : e.summary,
+        row.show(e.destination ?? e.summary, subtitle: localized("Core log"), outbound: e.destination == nil ? e.severity : e.summary,
           fallback: "exclamationmark.triangle.fill", warn: true, help: e.text, action: select)
         row.button.alphaValue = 1
       }
