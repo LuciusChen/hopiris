@@ -732,12 +732,15 @@ private func regionCode(_ tag: String) -> String? {
   }
   func refresh(_ change: Monitor.Change = .all) {
     guard isViewLoaded else { return }
+    if change == .connections && currentPage != .home && currentPage != .connections { return }
     if change == .all || change == .traffic {
-      formatRate(monitor.total?.down, arrow: "↓", tint: Ink.green, field: down)
-      formatRate(monitor.total?.up, arrow: "↑", tint: Ink.purple, field: up)
+      if currentPage == .home {
+        formatRate(monitor.total?.down, arrow: "↓", tint: Ink.green, field: down)
+        formatRate(monitor.total?.up, arrow: "↑", tint: Ink.purple, field: up)
+        spark.samples = monitor.history
+      }
       connection.textColor = monitor.total == nil ? Ink.warning : Ink.green
       connection.toolTip = monitor.apiStatus
-      spark.samples = monitor.history
     }
     let routes = change == .all || change == .routes
     let peers = change == .all || change == .peers
@@ -890,13 +893,15 @@ private func regionCode(_ tag: String) -> String? {
       }
     }
   }
-  private func entries() -> [Entry] {
+  private func entries(includeFlows: Bool = true) -> [Entry] {
     var result = monitor.events.map(Entry.log)
-    result += monitor.flows.rows.values.map(Entry.flow)
-    return result.sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
+    if includeFlows { result.append(contentsOf: monitor.flows.rows.values.lazy.map(Entry.flow)) }
+    result.sort { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
+    return result
   }
   private var mergeApps: Bool { defaults.object(forKey: "mergeApps") as? Bool ?? true }
   private func chooseApp() {
+    let mergeApps = self.mergeApps
     let clients = Set((frozen ?? entries()).compactMap { entry -> String? in
       guard case .flow(let r) = entry else { return nil }
       return r.connection.metadata.clientName(mergeBundle: mergeApps)
@@ -936,21 +941,25 @@ private func regionCode(_ tag: String) -> String? {
     let freezeHover = defaults.object(forKey: "hoverFreeze") as? Bool ?? true
     if displayedFilter == filter, hovering, freezeHover { return }
     displayedFilter = filter
-    var result = (frozen ?? entries()).filter { entry in
+    let cap = currentPage == .home ? 6 : 120
+    let onlyActive = frozen == nil && defaults.object(forKey: "keepClosed") as? Bool == false
+    let mergeApps = self.mergeApps
+    func matches(_ entry: Entry) -> Bool {
       switch entry {
       case .log(let e):
         return filter != "proxy" && (currentPage == .home || appName == nil)
           && (query.isEmpty || e.text.localizedCaseInsensitiveContains(query))
       case .flow(let r):
-        let c = r.connection, client = c.metadata.clientName(mergeBundle: mergeApps)
-        if defaults.object(forKey: "keepClosed") as? Bool == false, frozen == nil, !monitor.flows.isActive(r.id) { return false }
+        if onlyActive && !monitor.flows.isActive(r.id) { return false }
         if filter == "errors" || (filter == "proxy" && !r.isProxy) { return false }
+        if query.isEmpty && (currentPage == .home || appName == nil) { return true }
+        let c = r.connection, client = c.metadata.clientName(mergeBundle: mergeApps)
         if currentPage == .connections, let appName, client != appName { return false }
         return query.isEmpty || ([c.target, client ?? "", c.rule ?? ""] + (c.chains ?? [])).contains { $0.localizedCaseInsensitiveContains(query) }
       }
     }
-    let cap = currentPage == .home ? 6 : 120
-    result = Array(result.prefix(cap))
+    let candidates = frozen ?? entries(includeFlows: filter != "errors")
+    var result = Array(candidates.lazy.filter(matches).prefix(cap))
     if let expanded, !result.contains(where: { $0.id == expanded.id }) {
       result.insert(expanded, at: 0)
     }
@@ -1041,8 +1050,9 @@ private func regionCode(_ tag: String) -> String? {
         fill(boxed(r.button, inset: 3), in: choiceList)
       }
     case .groups:
-      if monitor.outboundGroups.isEmpty { choiceList.addArrangedSubview(label(localized("Waiting for data"))) }
-      for tag in monitor.outboundGroups {
+      let groups = monitor.outboundGroups
+      if groups.isEmpty { choiceList.addArrangedSubview(label(localized("Waiting for data"))) }
+      for tag in groups {
         let r = DataRow()
         groupRow(r, tag)
         fill(boxed(r.button, inset: 3), in: choiceList)
@@ -1060,9 +1070,10 @@ private func regionCode(_ tag: String) -> String? {
         }
         fill(boxed(info), in: choiceList)
       }
-      if monitor.sortedPeers.isEmpty { choiceList.addArrangedSubview(label(monitor.peerStatus)) }
-      let offline = monitor.sortedPeers.filter { monitor.peers.items[$0]?.Online == false }
-      let active = monitor.sortedPeers.filter { monitor.peers.items[$0]?.Online != false }
+      let sorted = monitor.sortedPeers, selected = monitor.peerID
+      if sorted.isEmpty { choiceList.addArrangedSubview(label(monitor.peerStatus)) }
+      let offline = sorted.filter { monitor.peers.items[$0]?.Online == false }
+      let active = sorted.filter { monitor.peers.items[$0]?.Online != false }
       let names = Dictionary(grouping: monitor.peers.items.values, by: { $0.HostName?.lowercased() ?? "" })
       for id in active + offline {
         guard let peer = monitor.peers.items[id] else { continue }
@@ -1080,7 +1091,7 @@ private func regionCode(_ tag: String) -> String? {
         let peerTitle = sameName > 1 || peer.HostName == localPeer?.HostName
           ? peer.dnsLabel ?? peer.HostName : peer.HostName ?? peer.dnsLabel
         let note = [localized("Show peer in overview"), peer.ID.map { "ID · " + $0 }].compactMap { $0 }.joined(separator: "\n")
-        let title = FlatButton(peerTitle ?? peer.TailscaleIPs?.first ?? localized("Unknown peer"), symbol: monitor.peerID == id ? "checkmark.circle.fill" : "circle",
+        let title = FlatButton(peerTitle ?? peer.TailscaleIPs?.first ?? localized("Unknown peer"), symbol: selected == id ? "checkmark.circle.fill" : "circle",
           help: note) { [weak self] in self?.monitor.selectPeer(id) }
         let probe = FlatButton(localized("Test"), symbol: "wave.3.right") { [weak self] in self?.monitor.probe(id) }
         probe.isEnabled = peer.Online != false && monitor.probingPeer == nil

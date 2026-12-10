@@ -99,6 +99,8 @@ private struct MenuBarGraphic: Equatable {
     return true
   }
   func update(_ change: Monitor.Change = .all) {
+    if monitor.open { panel.refresh(change) }
+    guard change != .connections else { return }
     let rate: Rate?
     if monitor.mergePeers, let local = monitor.total, let peer = monitor.peers.total {
       rate = local + peer
@@ -136,7 +138,6 @@ private struct MenuBarGraphic: Equatable {
       + (monitor.mergePeers ? " · Tailscale " + monitor.peerStatus : "")
     item.button?.toolTip = status
     item.button?.setAccessibilityLabel(status)
-    if monitor.open { panel.refresh(change) }
   }
   @objc func toggle() {
     guard let b = item.button else { return }
