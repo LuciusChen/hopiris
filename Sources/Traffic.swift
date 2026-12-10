@@ -210,6 +210,39 @@ func selectedPath(from group: String, in proxies: [String: Outbound]) -> [String
   return []
 }
 
+private func flagCode(_ character: Character) -> String? {
+  let scalars = character.unicodeScalars
+  guard scalars.count == 2, scalars.allSatisfy({ (0x1F1E6...0x1F1FF).contains($0.value) }) else { return nil }
+  return String(scalars.map { Character(UnicodeScalar($0.value - 0x1F1E6 + 65)!) })
+}
+
+func menuNodeName(_ tag: String) -> String {
+  tag.map { flagCode($0) ?? String($0) }.joined()
+}
+
+func regionCode(_ tag: String) -> String? {
+  if let code = tag.lazy.compactMap(flagCode).first { return code }
+  let tokens = tag.uppercased().split { !$0.isLetter }
+  let aliases = [("HK", ["Hong Kong", "香港"]), ("TW", ["Taiwan", "台湾", "台灣", "臺灣"]),
+    ("JP", ["Japan", "日本"]), ("SG", ["Singapore", "新加坡"]), ("US", ["United States", "美国", "美國"])]
+  return aliases.first { code, names in
+    tokens.contains(Substring(code)) || names.contains { tag.localizedCaseInsensitiveContains($0) }
+  }?.0
+}
+
+// Each region gets one shortcut. Keep its selected node as the representative.
+func quickNodes(_ options: [String], selected: String?) -> [(String, String)] {
+  let selectedLabel = selected.flatMap(regionCode)
+  var labels = Set<String>(), result: [(String, String)] = []
+  for tag in options {
+    let label = regionCode(tag) ?? tag
+    guard labels.insert(label).inserted else { continue }
+    result.append((label == selectedLabel ? selected ?? tag : tag, label))
+    if result.count == 5 { break }
+  }
+  return result
+}
+
 func isIPAddress(_ value: String) -> Bool {
   let address = String(value.prefix { $0 != "%" })
   var v4 = in_addr(), v6 = in6_addr()
@@ -221,7 +254,9 @@ private func timestamp(_ text: String) -> Date? {
 }
 
 struct FlowRow {
-  let isProxy: Bool
+  func isProxy(in proxies: [String: Outbound]) -> Bool {
+    connection.chains?.first.flatMap { proxies[$0]?.isProxyLeaf } ?? false
+  }
   var id: String { connection.id }
   var rate: Rate
   var seen: Double
@@ -232,11 +267,10 @@ struct Flows {
   private var time: Double?
   private(set) var rows: [String: FlowRow] = [:]
   func isActive(_ id: String) -> Bool { previous[id] != nil }
-  mutating func ingest(_ inputs: [Connection], at now: Double, proxies: [String: Outbound]) {
+  mutating func ingest(_ inputs: [Connection], at now: Double) {
     let dt = time.map { now - $0 } ?? 0
     var next: [String: Totals] = [:]
     for c in inputs {
-      let isProxy = c.chains?.first.flatMap { proxies[$0]?.isProxyLeaf } ?? false
       next[c.id] = c.totals
       var r = Rate()
       if let old = previous[c.id], dt > 0, dt < 10 {
@@ -249,7 +283,7 @@ struct Flows {
         rows[c.id]?.started ?? c.start.flatMap(timestamp)
         ?? Date()
       rows[c.id] = FlowRow(
-        isProxy: isProxy, rate: r, seen: now, started: started, connection: c)
+        rate: r, seen: now, started: started, connection: c)
     }
     for id in Array(rows.keys) where next[id] == nil {
       windows.removeValue(forKey: id)

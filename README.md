@@ -19,6 +19,8 @@ open build/Hopiris.app
 
 Start your sing-box client, click the menu bar icon, and open **Settings**. Enter the port and secret of your local Clash API controller. Hopiris defaults to `127.0.0.1:9090` and stores the secret in the macOS login keychain. If you already use a Clash dashboard, use the same local controller. For a configuration example, see the [setup guide](README.zh-CN.md#开始使用).
 
+If connections show destinations but no app names, check whether sing-box is collecting process information. On macOS, setting `route.find_process` to `true` enables process lookup even without process-based rules. [sing-box route options](https://sing-box.sagernet.org/configuration/route/#find_process)
+
 ## In the menu bar
 
 - **Traffic** shows upload above download, averaged over three seconds. The default counts traffic handled by sing-box. Independent Tailscale peer traffic is shown separately. Enabling the combined estimate marks the menu bar reading with ≈.

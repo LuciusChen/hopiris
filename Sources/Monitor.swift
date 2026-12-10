@@ -3,11 +3,13 @@ import Foundation
 import Security
 
 enum AccessKey {
-  private static let base: [String: Any] = [
-    kSecClass as String: kSecClassGenericPassword,
-    kSecAttrService as String: "org.singboxmenu.controller",
-    kSecAttrAccount as String: "127.0.0.1",
-  ]
+  private static var base: [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "org.singboxmenu.controller",
+      kSecAttrAccount as String: "127.0.0.1",
+    ]
+  }
   static func read() -> String {
     var query = base
     query[kSecReturnData as String] = true
@@ -50,6 +52,7 @@ final class TailCommand: @unchecked Sendable {
             let paths = [
               "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale",
               "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+              NSHomeDirectory() + "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
             ]
             guard let path = paths.first(where: FileManager.default.isExecutableFile(atPath:))
             else {
@@ -145,7 +148,7 @@ struct TerminalProxy {
 }
 
 @MainActor final class Monitor {
-  enum Change { case all, traffic, connections, routes, peers }
+  enum Change { case all, traffic, connections, routes, peers, progress }
   var onChange: (Change) -> Void = { _ in }
   var port = UserDefaults.standard.integer(forKey: "port")
   var key: String
@@ -156,11 +159,13 @@ struct TerminalProxy {
   private(set) var events: [CoreEvent] = [], logState = localized("Connecting…")
   private var logJob: Task<Void, Never>?, logGeneration = 0
   private var configRevision = 0, proxyRevision = 0
-  private(set) var busy = false
+  private enum Operation { case idle, testing, switching }
+  private var operation = Operation.idle
+  var busy: Bool { operation == .switching }
+  var testing: Bool { operation == .testing }
   private var probeAttempts: [String: Date] = [:]
   private(set) var probingPeer: String?
   private(set) var failedProbes: Set<String> = []
-  private var modeJob: Task<Void, Never>?
   var preferredPeer: String? { UserDefaults.standard.string(forKey: "preferredPeer") }
   var peerID: String? {
     if let preferredPeer, peers.items[preferredPeer] != nil { return preferredPeer }
@@ -310,20 +315,10 @@ struct TerminalProxy {
     trafficJob?.cancel()
     logJob?.cancel()
     actionJob?.cancel()
-    busy = false
+    operation = .idle
     if !open { stopDetails() }
     events = []
     startLogs()
-    modeJob?.cancel()
-    modeJob = Task {
-      while !Task.isCancelled {
-        if !open {
-          if UserDefaults.standard.string(forKey: "menuStyle") == "node" { await loadRouting() }
-          else { await loadMode() }
-        }
-        try? await Task.sleep(nanoseconds: 60_000_000_000)
-      }
-    }
     peerJob?.cancel()
     peerJob = nil
     total = nil
@@ -339,6 +334,7 @@ struct TerminalProxy {
     onChange(.all)
     trafficJob = Task {
       var backoff: UInt64 = 1
+      var reconnecting = false
       while !Task.isCancelled {
         var average = WindowRate()
         var last: TimeInterval?
@@ -355,6 +351,10 @@ struct TerminalProxy {
               onChange(.traffic)
               return
             }
+            if reconnecting {
+              reconnecting = false
+              startRoutePolling()
+            }
             last = t
             backoff = 1
             let rate = average.push(
@@ -367,6 +367,7 @@ struct TerminalProxy {
           }
         } catch {
           if Task.isCancelled { return }
+          reconnecting = true
           total = nil
           history = []
           let message: String
@@ -384,13 +385,16 @@ struct TerminalProxy {
         backoff = min(30, backoff * 2)
       }
     }
-    if open { startDetails() }
+    if open { startDetails() } else { startRoutePolling() }
     syncPeerSampling()
   }
   func setOpen(_ value: Bool) {
     guard open != value else { return }
     open = value
-    if value { startDetails() } else { stopDetails() }
+    if value { startDetails() } else {
+      stopDetails()
+      startRoutePolling()
+    }
     syncPeerSampling()
     onChange(.all)
   }
@@ -411,7 +415,7 @@ struct TerminalProxy {
     peerJob = Task {
       while !Task.isCancelled {
         let oldPeers = peers, oldStatus = peerStatus
-        var seconds: UInt64 = 3
+        var seconds: UInt64 = open ? 3 : 10
         do {
           let data = try await TailCommand().run(["status", "--json"])
           try Task.checkCancellation()
@@ -434,21 +438,26 @@ struct TerminalProxy {
       }
     }
   }
-  private func startDetails() {
-    stopDetails()
+  private func startRoutePolling() {
+    proxyJob?.cancel()
     proxyJob = Task {
       while !Task.isCancelled {
-        await loadRouting()
-        try? await Task.sleep(nanoseconds: 15_000_000_000)
+        if open || UserDefaults.standard.string(forKey: "menuStyle") == "node" { await loadRouting() }
+        else { await loadMode() }
+        try? await Task.sleep(nanoseconds: open ? 15_000_000_000 : 60_000_000_000)
       }
     }
+  }
+  private func startDetails() {
+    stopDetails()
+    startRoutePolling()
     flowJob = Task {
       while !Task.isCancelled {
         do {
           try await stream("connections") { data in
             let now = ProcessInfo.processInfo.systemUptime
             let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
-            flows.ingest(snapshot.connections ?? [], at: now, proxies: proxies)
+            flows.ingest(snapshot.connections ?? [], at: now)
             detailsStatus = ""
             onChange(.connections)
           }
@@ -465,12 +474,16 @@ struct TerminalProxy {
   private func stopDetails() {
     flowJob?.cancel()
     proxyJob?.cancel()
+    if testing {
+      actionJob?.cancel()
+      operation = .idle
+      actionStatus = ""
+    }
     probeJob?.cancel()
     probeJob = nil
     if let probingPeer { probeAttempts.removeValue(forKey: probingPeer) }
     probingPeer = nil
     flows = Flows()
-    if UserDefaults.standard.string(forKey: "menuStyle") != "node" { proxies = [:] }
     detailsStatus = localized("Waiting for data")
   }
   func loadRouting() async {
@@ -513,6 +526,7 @@ struct TerminalProxy {
       return
     }
     probeJob?.cancel()
+    if let probingPeer { probeAttempts.removeValue(forKey: probingPeer) }
     probeAttempts[id] = Date()
     probingPeer = id
     onChange(.peers)
@@ -581,13 +595,15 @@ struct TerminalProxy {
     probeIfDue(id)
     onChange(.peers)
   }
-  private func perform(_ message: String, work: @escaping @MainActor () async throws -> String) {
-    guard !busy else { return }
-    busy = true
+  private func perform(_ message: String, test: Bool = false, work: @escaping @MainActor () async throws -> String) {
+    guard !busy, !(test && testing) else { return }
+    if testing { actionJob?.cancel() }
+    operation = test ? .testing : .switching
     actionStatus = message
     onChange(.all)
     actionJob = Task {
       do {
+        try Task.checkCancellation()
         let result = try await work()
         try Task.checkCancellation()
         actionStatus = result
@@ -595,7 +611,7 @@ struct TerminalProxy {
         if Task.isCancelled { return }
         actionStatus = error.localizedDescription
       }
-      busy = false
+      operation = .idle
       onChange(.all)
     }
   }
@@ -635,7 +651,7 @@ struct TerminalProxy {
   func testExits(group: String? = nil) {
     let leaves = testableNodes(in: group)
     guard !leaves.isEmpty else { return }
-    perform(localized("Testing URL latency…")) { [self] in
+    perform(localized("Testing URL latency…"), test: true) { [self] in
       var failed: [String] = []
       var remaining = leaves.makeIterator()
       await withTaskGroup(of: (String, Bool).self) { tasks in
@@ -654,9 +670,14 @@ struct TerminalProxy {
           }
         }
         for _ in 0..<min(4, leaves.count) { if let tag = remaining.next() { enqueue(tag) } }
+        var completed = 0
         while let (tag, ok) = await tasks.next() {
+          guard !Task.isCancelled else { break }
+          completed += 1
+          actionStatus = localized("Testing URL latency…") + "  " + "\(completed)/\(leaves.count)"
+          onChange(.progress)
           if !ok { failed.append(tag) }
-          if !Task.isCancelled, let next = remaining.next() { enqueue(next) }
+          if let next = remaining.next() { enqueue(next) }
         }
       }
       try Task.checkCancellation()

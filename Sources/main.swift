@@ -16,11 +16,14 @@ private struct MenuBarGraphic: Equatable {
   var node: String?, dimIdle = true
 
   func image() -> NSImage {
-    let width: CGFloat = iconOnly ? 18 : node != nil ? 118 : estimated ? 69 : 62
+    let nodeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    let width: CGFloat = iconOnly ? 18 : node.map {
+      min(118, 23 + ceil(($0 as NSString).size(withAttributes: [.font: nodeFont]).width))
+    } ?? (estimated ? 69 : 62)
     let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
       let markRect = NSRect(x: 1, y: 3, width: 16, height: 16)
       Self.mark?.draw(in: markRect, from: .zero, operation: .sourceOver, fraction: up == nil ? 0.45 : 1)
-      if direct || up == nil {
+      if direct && up != nil {
         NSColor.black.setFill()
         NSBezierPath(ovalIn: .init(x: 15, y: 2, width: 2.5, height: 2.5)).fill()
       }
@@ -29,7 +32,7 @@ private struct MenuBarGraphic: Equatable {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingMiddle
         (node as NSString).draw(in: .init(x: 20, y: 4, width: width - 21, height: 15),
-          withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+          withAttributes: [.font: nodeFont,
             .foregroundColor: NSColor.black, .paragraphStyle: paragraph])
         return true
       }
@@ -74,6 +77,16 @@ private struct MenuBarGraphic: Equatable {
   private var graphic: MenuBarGraphic?
   private var outsideClickMonitor: Any?, escapeMonitor: Any?
   func applicationDidFinishLaunching(_ notification: Notification) {
+    let menu = NSMenu()
+    menu.addItem(withTitle: "Hopiris", action: nil, keyEquivalent: "").submenu = NSMenu(title: "Hopiris")
+    let edit = NSMenu(title: localized("Edit"))
+    for (name, key, action) in [("Cut", "x", #selector(NSText.cut(_:))),
+      ("Copy", "c", #selector(NSText.copy(_:))), ("Paste", "v", #selector(NSText.paste(_:))),
+      ("Select All", "a", #selector(NSText.selectAll(_:)))] {
+      edit.addItem(withTitle: localized(name), action: action, keyEquivalent: key)
+    }
+    menu.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
+    NSApp.mainMenu = menu
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     guard let b = item.button else { return }
     b.title = ""
@@ -99,8 +112,11 @@ private struct MenuBarGraphic: Equatable {
     return true
   }
   func update(_ change: Monitor.Change = .all) {
-    if monitor.open { panel.refresh(change) }
-    guard change != .connections else { return }
+    if monitor.open {
+      panel.refresh(change)
+      if change == .all { popover.appearance = panel.view.appearance }
+    }
+    guard change != .connections && change != .progress else { return }
     let rate: Rate?
     if monitor.mergePeers, let local = monitor.total, let peer = monitor.peers.total {
       rate = local + peer
@@ -110,10 +126,10 @@ private struct MenuBarGraphic: Equatable {
     let style = UserDefaults.standard.string(forKey: "menuStyle") ?? "dual"
     var node: String?
     if style == "node" {
-      if monitor.config?.mode?.lowercased() == "direct" { node = localized("Direct") }
+      if monitor.total != nil, monitor.config?.mode?.lowercased() == "direct" { node = localized("Direct") }
       else if let tag = monitor.primaryOutbounds.first, monitor.total != nil {
         let leaf = selectedPath(from: tag, in: monitor.proxies).last ?? tag
-        node = [leaf, monitor.proxies[leaf]?.latency].compactMap { $0 }.joined(separator: "  ")
+        node = [menuNodeName(leaf), monitor.proxies[leaf]?.latency].compactMap { $0 }.joined(separator: "  ")
       } else { node = "—" }
     }
     let next = MenuBarGraphic(
@@ -153,7 +169,7 @@ private struct MenuBarGraphic: Equatable {
   }
   func popoverWillShow(_ notification: Notification) {
     escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      if let self, event.keyCode == 53, self.popover.isShown, self.panel.goBack() { return nil }
+      if let self, event.keyCode == 53, self.popover.isShown, self.panel.handleEscape() { return nil }
       return event
     }
     // An accessory app can show its panel while another application is still active.

@@ -21,11 +21,11 @@ private enum Ink {
     case "emerald": return pair(0x087c5e, 0x62d7ab)
     case "peach": return pair(0xaf5329, 0xffac84)
     case "indigo": return pair(0x6055b7, 0xb2a4ff)
-    default: return pair(0x1266bb, 0x78b6ff)
+    default: return .controlAccentColor
     }
   }
 }
-func label(
+@MainActor func label(
   _ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, numeric: Bool = false
 ) -> NSTextField {
   let f = NSTextField(labelWithString: text)
@@ -38,7 +38,7 @@ func label(
   f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
   return f
 }
-private func line(_ views: [NSView] = [], gap: CGFloat = 6) -> NSStackView {
+@MainActor private func line(_ views: [NSView] = [], gap: CGFloat = 6) -> NSStackView {
   let s = NSStackView(views: views)
   s.orientation = .horizontal
   s.alignment = .centerY
@@ -46,23 +46,23 @@ private func line(_ views: [NSView] = [], gap: CGFloat = 6) -> NSStackView {
   s.detachesHiddenViews = true
   return s
 }
-private func column(_ spacing: CGFloat = 2) -> NSStackView {
+@MainActor private func column(_ spacing: CGFloat = 2) -> NSStackView {
   let s = NSStackView()
   s.orientation = .vertical
   s.alignment = .leading
   s.spacing = spacing
   return s
 }
-private func fill(_ view: NSView, in parent: NSStackView) {
+@MainActor private func fill(_ view: NSView, in parent: NSStackView) {
   parent.addArrangedSubview(view)
   view.widthAnchor.constraint(equalTo: parent.widthAnchor).isActive = true
 }
-private func space() -> NSView {
+@MainActor private func space() -> NSView {
   let view = NSView()
   view.setContentHuggingPriority(.init(1), for: .horizontal)
   return view
 }
-private func pin(_ child: NSView, to parent: NSView, x: CGFloat = 0, y: CGFloat = 0) {
+@MainActor private func pin(_ child: NSView, to parent: NSView, x: CGFloat = 0, y: CGFloat = 0) {
   child.translatesAutoresizingMaskIntoConstraints = false
   parent.addSubview(child)
   NSLayoutConstraint.activate([
@@ -72,13 +72,13 @@ private func pin(_ child: NSView, to parent: NSView, x: CGFloat = 0, y: CGFloat 
     child.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -y),
   ])
 }
-private func clear(_ s: NSStackView) {
+@MainActor private func clear(_ s: NSStackView) {
   for v in s.arrangedSubviews {
     s.removeArrangedSubview(v)
     v.removeFromSuperview()
   }
 }
-private func symbol(_ name: String, _ size: CGFloat, color: NSColor = Ink.muted) -> NSImageView {
+@MainActor private func symbol(_ name: String, _ size: CGFloat, color: NSColor = Ink.muted) -> NSImageView {
   let image = NSImageView()
   image.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
   image.symbolConfiguration = .init(pointSize: size, weight: .regular)
@@ -186,7 +186,7 @@ private final class SegmentTrack: Surface {
   required init?(coder: NSCoder) { fatalError() }
   func update(
     _ items: [(String, String)], selected: String?, enabled: Bool = true,
-    unavailable: Set<String> = [], pick: @escaping (String) -> Void
+    unavailable: Set<String> = [], showTags: Bool = false, pick: @escaping (String) -> Void
   ) {
     let keys = items.map { $0.0 }
     if keys != previous {
@@ -209,7 +209,7 @@ private final class SegmentTrack: Surface {
       b.isEnabled = enabled && !unavailable.contains(item.0)
       b.toolTip =
         unavailable.contains(item.0)
-        ? localized("This mode is unavailable in the active profile") : nil
+        ? localized("This mode is unavailable in the active profile") : (showTags ? item.0 : nil)
     }
   }
 }
@@ -235,7 +235,7 @@ private final class Sparkline: NSView {
   }
 }
 
-private final class DataRow {
+@MainActor private final class DataRow {
   let button = FlatButton(), glyph = NSImageView(), name = label("", weight: .medium),
     hint = label("", size: 10.5)
   let value = label("", size: 12), metric = label("", size: 11, numeric: true)
@@ -292,7 +292,7 @@ extension Connection {
   }
 }
 
-private final class ConnectionRow {
+@MainActor private final class ConnectionRow {
   let button = FlatButton()
   private let icon = NSImageView(), title = label("", size: 12, weight: .semibold)
   private let subtitle = label("", size: 10.5), exit = label("", size: 11, weight: .medium)
@@ -349,6 +349,7 @@ private final class ConnectionRow {
 }
 
 private final class LatencyBar: NSView {
+  var color = Ink.accent { didSet { if color != oldValue { needsDisplay = true } } }
   var delay: Int? { didSet { if delay != oldValue { needsDisplay = true } } }
   override func draw(_ dirtyRect: NSRect) {
     Ink.hair.setFill()
@@ -356,21 +357,21 @@ private final class LatencyBar: NSView {
     guard let delay, delay > 0 else { return }
     var bar = bounds
     bar.size.width *= max(0.08, min(1, 80 / CGFloat(delay + 80)))
-    Ink.accent.setFill()
+    color.setFill()
     NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
   }
 }
 
 private final class RouteTile: FlatButton {
   let caption: NSTextField, name: NSTextField, detail = label("", size: 10, weight: .medium, numeric: true)
-  let bar = LatencyBar()
+  let bar = LatencyBar(), chevron = symbol("chevron.right", 8)
   var tone: NSColor? { didSet { needsDisplay = true } }
   init(hero: Bool) {
     caption = label("", size: 10, weight: .semibold)
     name = label("", size: hero ? 17 : 12, weight: .semibold)
     super.init()
     let stack = column(hero ? 6 : 2)
-    let head = line([caption, space(), hero ? symbol("chevron.right", 8) : detail], gap: 2)
+    let head = line([caption, space(), hero ? chevron : detail], gap: 2)
     fill(head, in: stack)
     fill(name, in: stack)
     if hero {
@@ -405,24 +406,10 @@ private final class RouteTile: FlatButton {
   }
 }
 
-private func boxed(_ child: NSView, inset: CGFloat = 7) -> NSView {
+@MainActor private func boxed(_ child: NSView, inset: CGFloat = 7) -> NSView {
   let box = Surface(Ink.tile, 12)
   pin(child, to: box, x: inset, y: inset)
   return box
-}
-
-private func regionCode(_ tag: String) -> String? {
-  for character in tag {
-    let scalars = character.unicodeScalars
-    if scalars.count == 2, scalars.allSatisfy({ (0x1F1E6...0x1F1FF).contains($0.value) }) {
-      return String(scalars.map { Character(UnicodeScalar($0.value - 0x1F1E6 + 65)!) })
-    }
-  }
-  let aliases = [("HK", ["Hong Kong", "香港"]), ("TW", ["Taiwan", "台湾", "台灣", "臺灣"]),
-    ("JP", ["Japan", "日本"]), ("SG", ["Singapore", "新加坡"]), ("US", ["United States", "美国", "美國"])]
-  return aliases.first { code, names in
-    tag.caseInsensitiveCompare(code) == .orderedSame || names.contains { tag.localizedCaseInsensitiveContains($0) }
-  }?.0
 }
 
 @MainActor final class Panel: NSViewController, NSSearchFieldDelegate {
@@ -458,13 +445,14 @@ private func regionCode(_ tag: String) -> String? {
   private let scroll = PanelScrollView(), document = Surface(.clear), body = column(8)
   private let recentStack = column(0)
   private var recentRows: [ConnectionRow] = []
+  private var visibleRows = 0
   private let recentHint = label("", size: 11), status = label("", size: 11),
     modesFallback = label("—", size: 12)
   private var scrollHeight: NSLayoutConstraint!
   private var filter = "all"
   private var feedback: String?, feedbackWork: DispatchWorkItem?
   private var portField: NSTextField?, secretField: NSSecureTextField?, proxyField: NSTextField?
-  private var idleBox: NSButton?, mergedBox: NSButton?
+  private let apiState = label("", size: 11)
   init(_ monitor: Monitor) {
     self.monitor = monitor
     super.init(nibName: nil, bundle: nil)
@@ -605,9 +593,12 @@ private func regionCode(_ tag: String) -> String? {
     }
     buildPage()
     refresh()
+    scrollToTop()
+    view.window?.makeFirstResponder(nil)
+  }
+  private func scrollToTop() {
     scroll.contentView.scroll(to: .zero)
     scroll.reflectScrolledClipView(scroll.contentView)
-    view.window?.makeFirstResponder(nil)
   }
   private func buildPage() {
     clear(body)
@@ -658,7 +649,7 @@ private func regionCode(_ tag: String) -> String? {
     case .nodeInfo(let group, let tag):
       secondaryTitle.stringValue = tag
       fill(boxed(fieldsView([(localized("Outbound path"), group + " → " + tag),
-        (localized("Measure outbound URL latency"), monitor.proxies[tag]?.latency ?? "—")])), in: body)
+        (localized("Latency"), monitor.proxies[tag]?.latency ?? "—")])), in: body)
     case .settings:
       secondaryTitle.stringValue = localized("Settings")
       buildSettings()
@@ -669,12 +660,25 @@ private func regionCode(_ tag: String) -> String? {
     search.setAccessibilityLabel(localized(key))
     fill(search, in: body)
   }
+  func handleEscape() -> Bool {
+    if let editor = view.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return false }
+    if search.window != nil, search.currentEditor() != nil, !search.stringValue.isEmpty {
+      search.stringValue = ""
+      updateSearch()
+      return true
+    }
+    return goBack()
+  }
   func controlTextDidChange(_ obj: Notification) {
     guard obj.object as? NSSearchField === search else { return }
+    updateSearch()
+  }
+  private func updateSearch() {
     query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     displayedFilter = ""
     expanded = nil
     refresh()
+    scrollToTop()
   }
   private func fieldsView(_ fields: [(String, String)]) -> NSStackView {
     let stack = column(4)
@@ -692,7 +696,9 @@ private func regionCode(_ tag: String) -> String? {
     recentRows = []
     if currentPage == .connections { addSearch("Search host, app or outbound") }
     let card = column(4)
-    let header = line([heading(localized(currentPage == .home ? "Recent connections" : "Connections")), space(), pause], gap: 3)
+    let header = line([heading(localized(currentPage == .home ? "Recent connections" : "Connections")), space()], gap: 3)
+    if currentPage == .home { header.addArrangedSubview(filters) }
+    header.addArrangedSubview(pause)
     pause.run = { [weak self] in
       guard let self else { return }
       self.frozen = self.frozen == nil ? self.entries() : nil
@@ -700,8 +706,7 @@ private func regionCode(_ tag: String) -> String? {
       self.refresh()
     }
     fill(header, in: card)
-    fill(line([filters, space(), appFilter]), in: card)
-    appFilter.isHidden = currentPage == .home
+    if currentPage == .connections { fill(line([filters, space(), appFilter]), in: card) }
     appFilter.run = { [weak self] in self?.chooseApp() }
     fill(recentStack, in: card)
     recentHint.textColor = Ink.muted
@@ -741,11 +746,13 @@ private func regionCode(_ tag: String) -> String? {
       }
       connection.textColor = monitor.total == nil ? Ink.warning : Ink.green
       connection.toolTip = monitor.apiStatus
+      if currentPage == .settings { apiState.stringValue = monitor.apiStatus }
     }
     let routes = change == .all || change == .routes
     let peers = change == .all || change == .peers
-    let connections = change == .all || change == .connections
+    let connections = change == .all || change == .connections || (change == .routes && filter == "proxy")
     if routes { updateModes() }
+    let previousRows = visibleRows
     switch currentPage {
     case .home:
       if routes { refreshOutbounds() }
@@ -765,7 +772,7 @@ private func regionCode(_ tag: String) -> String? {
     status.toolTip = message
     let visibilityChanged = status.isHidden != message.isEmpty
     status.isHidden = message.isEmpty
-    if change != .traffic || visibilityChanged { resize() }
+    if visibilityChanged || previousRows != visibleRows || [.all, .routes, .peers].contains(change) { resize() }
   }
   private func updateModes() {
     let config = monitor.config
@@ -785,18 +792,21 @@ private func regionCode(_ tag: String) -> String? {
     modes.isHidden = names.isEmpty
     modesFallback.isHidden = !names.isEmpty
     modesFallback.stringValue = config?.displayMode ?? "—"
-    test.isEnabled = !monitor.busy && !monitor.testableNodes().isEmpty
+    test.isEnabled = !monitor.busy && !monitor.testing && !monitor.testableNodes().isEmpty
     if case .group(let tag) = currentPage {
-      secondaryTest.isEnabled = !monitor.busy && !monitor.testableNodes(in: tag).isEmpty
+      secondaryTest.isEnabled = !monitor.busy && !monitor.testing && !monitor.testableNodes(in: tag).isEmpty
     }
   }
   private func resize() {
     let w = width - 28
     let cap = min(442, max(160, (view.window?.screen?.visibleFrame.height ?? 820) - 230))
-    scrollHeight.constant = cap
     document.setFrameSize(.init(width: w, height: max(1, document.frame.height)))
     let h = ceil(body.fittingSize.height) + 2
-    document.setFrameSize(.init(width: w, height: max(h, cap)))
+    scrollHeight.constant = min(h, cap)
+    document.setFrameSize(.init(width: w, height: h))
+    let clip = scroll.contentView
+    clip.scroll(to: clip.constrainBoundsRect(clip.bounds).origin)
+    scroll.reflectScrolledClipView(clip)
     let natural = ceil(outer.fittingSize.height) + 24
     let size = NSSize(width: width, height: natural)
     if preferredContentSize != size { preferredContentSize = size }
@@ -832,12 +842,15 @@ private func regionCode(_ tag: String) -> String? {
     let direct = mode == "direct"
     let caption = direct ? "DIRECT" : mode == "global" ? "GLOBAL" : auto ? "AUTO" : primary != nil ? "MANUAL" : "Clash API"
     hero.tone = direct ? nil : primary == nil ? Ink.warning : mode == "global" ? Ink.purple : Ink.accent
+    hero.bar.color = hero.tone ?? Ink.accent
     hero.bar.delay = direct ? nil : latency
     hero.display(caption, direct ? localized("Direct") : leaf ?? localized("Controller unavailable"),
       direct ? localized("Direct routing") : latency.map { "\($0) ms  ·  " + (primary ?? "") } ?? primary ?? monitor.apiStatus,
       help: path.isEmpty ? monitor.apiStatus : path.joined(separator: " → ")) { [weak self] in
         self?.navigate(primary.map(Page.group) ?? .settings)
       }
+    hero.isEnabled = !direct
+    hero.chevron.isHidden = direct
     let v6 = groups.dropFirst().first
     let v6Path = v6.map { [$0] + selectedPath(from: $0, in: monitor.proxies) } ?? []
     let delay = v6Path.last.flatMap { monitor.proxies[$0]?.latency }
@@ -848,8 +861,8 @@ private func regionCode(_ tag: String) -> String? {
       }
     let options = primary.flatMap { monitor.proxies[$0] }
     quick.isHidden = direct || options?.type.lowercased() != "selector"
-    let items = (options?.all ?? []).prefix(5).map { ($0, regionCode($0) ?? $0) }
-    quick.update(items, selected: options?.now, enabled: !monitor.busy) { [weak self] node in
+    let items = quickNodes(options?.all ?? [], selected: options?.now)
+    quick.update(items, selected: options?.now, enabled: !monitor.busy, showTags: true) { [weak self] node in
       if let primary { self?.monitor.selectNode(group: primary, node: node) }
     }
   }
@@ -921,6 +934,7 @@ private func regionCode(_ tag: String) -> String? {
     displayedFilter = ""
     expanded = nil
     refresh()
+    scrollToTop()
   }
   private func refreshRecent() {
     let trackingLog = monitor.logState.isEmpty
@@ -931,13 +945,16 @@ private func regionCode(_ tag: String) -> String? {
       self?.filter = f
       self?.expanded = nil
       self?.refresh()
+      self?.scrollToTop()
     }
     pause.chosen = frozen != nil
     pause.image = NSImage(systemSymbolName: frozen == nil ? "pause" : "play.fill", accessibilityDescription: nil)
     pause.toolTip = localized(frozen == nil ? "Pause list" : "Resume list")
     pause.setAccessibilityLabel(pause.toolTip)
     appFilter.title = appName ?? localized("All apps")
-    let hovering = recentRows.contains { !$0.button.isHidden && $0.button.hovering }
+    let hovering = recentStack.window.map {
+      recentStack.visibleRect.contains(recentStack.convert($0.mouseLocationOutsideOfEventStream, from: nil))
+    } ?? false
     let freezeHover = defaults.object(forKey: "hoverFreeze") as? Bool ?? true
     if displayedFilter == filter, hovering, freezeHover { return }
     displayedFilter = filter
@@ -951,7 +968,7 @@ private func regionCode(_ tag: String) -> String? {
           && (query.isEmpty || e.text.localizedCaseInsensitiveContains(query))
       case .flow(let r):
         if onlyActive && !monitor.flows.isActive(r.id) { return false }
-        if filter == "errors" || (filter == "proxy" && !r.isProxy) { return false }
+        if filter == "errors" || (filter == "proxy" && !r.isProxy(in: monitor.proxies)) { return false }
         if query.isEmpty && (currentPage == .home || appName == nil) { return true }
         let c = r.connection, client = c.metadata.clientName(mergeBundle: mergeApps)
         if currentPage == .connections, let appName, client != appName { return false }
@@ -963,6 +980,7 @@ private func regionCode(_ tag: String) -> String? {
     if let expanded, !result.contains(where: { $0.id == expanded.id }) {
       result.insert(expanded, at: 0)
     }
+    visibleRows = result.count
     while recentRows.count < result.count {
       let row = ConnectionRow()
       fill(row.button, in: recentStack)
@@ -1129,16 +1147,18 @@ private func regionCode(_ tag: String) -> String? {
       updatePreferenceTrack(track, items: items, key: key)
     }
     choices("Appearance", "panelAppearance", [("system", "System"), ("light", "Light"), ("dark", "Dark")])
-    choices("Accent", "panelAccent", [("system", "Blue"), ("emerald", "Emerald"), ("peach", "Peach"), ("indigo", "Indigo")])
+    choices("Accent", "panelAccent", [("system", "System"), ("emerald", "Emerald"), ("peach", "Peach"), ("indigo", "Indigo")])
     choices("Menu bar", "menuStyle", [("dual", "Upload / download"), ("node", "Node and latency"), ("icon", "Icon")])
     choices("Peer probe", "probeCadence", [("5", "5 min"), ("15", "15 min"), ("manual", "Manual")])
     fill(boxed(appearance), in: body)
     let options = column(4)
     for (key, title) in [("dimIdle", "Dim idle speeds"), ("hoverFreeze", "Freeze list on hover"),
-      ("keepClosed", "Keep closed connections for 45 s"), ("mergeApps", "Group processes by app")] {
+      ("keepClosed", "Keep closed connections for 45 s"), ("mergeApps", "Group processes by app"),
+      ("hideIdle", "Only show the icon when idle"), ("mergePeers", "Include standalone Tailscale (estimate)")] {
       let box = NSButton(checkboxWithTitle: localized(title), target: self, action: #selector(togglePreference(_:)))
       box.identifier = .init(key)
-      box.state = defaults.object(forKey: key) as? Bool == false ? .off : .on
+      let initial = key != "hideIdle" && key != "mergePeers"
+      box.state = (defaults.object(forKey: key) as? Bool ?? initial) ? .on : .off
       options.addArrangedSubview(box)
     }
     let login = NSButton(checkboxWithTitle: localized("Launch at login"), target: self, action: #selector(toggleLogin(_:)))
@@ -1148,7 +1168,7 @@ private func regionCode(_ tag: String) -> String? {
     fill(boxed(options), in: body)
     let api = column(6)
     api.addArrangedSubview(heading("Clash API"))
-    api.addArrangedSubview(label(monitor.apiStatus, size: 11))
+    api.addArrangedSubview(apiState)
     let port = NSTextField(string: String(monitor.port))
     let secret = NSSecureTextField(string: monitor.key)
     let http = UserDefaults.standard.integer(forKey: "httpProxyPort")
@@ -1166,17 +1186,6 @@ private func regionCode(_ tag: String) -> String? {
       field.setAccessibilityLabel(title)
       fill(line([f, field]), in: api)
     }
-    let idle = NSButton(
-      checkboxWithTitle: localized("Only show the icon when idle"), target: nil, action: nil)
-    let merge = NSButton(
-      checkboxWithTitle: localized("Include standalone Tailscale (estimate)"), target: nil,
-      action: nil)
-    idle.state = monitor.hideIdle ? .on : .off
-    merge.state = monitor.mergePeers ? .on : .off
-    idleBox = idle
-    mergedBox = merge
-    api.addArrangedSubview(idle)
-    api.addArrangedSubview(merge)
     api.addArrangedSubview(
       FlatButton(localized("Save"), symbol: "checkmark") { [weak self] in self?.saveSettings() })
     fill(boxed(api), in: body)
@@ -1193,6 +1202,7 @@ private func regionCode(_ tag: String) -> String? {
   }
   @objc private func togglePreference(_ box: NSButton) {
     guard let key = box.identifier?.rawValue else { return }
+    if key == "mergePeers" { monitor.setMerged(box.state == .on); return }
     defaults.set(box.state == .on, forKey: key)
     monitor.onChange(.all)
   }
@@ -1208,7 +1218,7 @@ private func regionCode(_ tag: String) -> String? {
   private func saveSettings() {
     guard let portField, let secretField, let proxyField else { return }
     let input = proxyField.stringValue.trimmingCharacters(in: .whitespaces)
-    guard let port = Int(portField.stringValue), (1...65535).contains(port),
+    guard let port = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port),
       input.isEmpty || (Int(input).map { (1...65535).contains($0) } ?? false)
     else {
       tell(localized("Enter a port from 1 to 65535."))
@@ -1225,10 +1235,8 @@ private func regionCode(_ tag: String) -> String? {
     let defaults = UserDefaults.standard
     defaults.set(port, forKey: "port")
     defaults.set(Int(input) ?? 0, forKey: "httpProxyPort")
-    defaults.set(idleBox?.state == .on, forKey: "hideIdle")
-    monitor.setMerged(mergedBox?.state == .on)
     if changed { monitor.start() }
-    navigate(.home)
+    tell(localized("Saved"))
   }
   private func tell(_ text: String) {
     feedbackWork?.cancel()

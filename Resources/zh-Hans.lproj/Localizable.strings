@@ -123,3 +123,9 @@
 "Offline devices (%ld)" = "离线设备（%ld）";
 "Last seen %@" = "最后在线 %@";
 "Unknown peer" = "未知设备";
+"Edit" = "编辑";
+"Cut" = "剪切";
+"Paste" = "粘贴";
+"Select All" = "全选";
+"Latency" = "延迟";
+"Saved" = "已保存";

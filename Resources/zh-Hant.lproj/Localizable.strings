@@ -123,3 +123,9 @@
 "Offline devices (%ld)" = "離線裝置（%ld）";
 "Last seen %@" = "上次上線 %@";
 "Unknown peer" = "未知裝置";
+"Edit" = "編輯";
+"Cut" = "剪下";
+"Paste" = "貼上";
+"Select All" = "全選";
+"Latency" = "延遲";
+"Saved" = "已儲存";

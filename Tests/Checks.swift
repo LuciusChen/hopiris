@@ -64,7 +64,7 @@ private final class ControllerFixture: URLProtocol {
   }
   @MainActor static func waitForAction(_ monitor: Monitor) async throws {
     for _ in 0..<200 {
-      if !monitor.busy { return }
+      if !monitor.busy && !monitor.testing { return }
       try await Task.sleep(nanoseconds: 10_000_000)
     }
     throw Failure("Fixture action timed out")
@@ -137,6 +137,13 @@ private final class ControllerFixture: URLProtocol {
       precondition(panel.goBack())
       let initialSize = panel.preferredContentSize
       openProxy()
+      let search = allViews(panel.view).compactMap { $0 as? NSSearchField }.first!
+      precondition(window.makeFirstResponder(search))
+      search.stringValue = "a node that does not exist"
+      panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+      precondition(scroll.contentView.bounds.minY == 0)
+      precondition(panel.handleEscape() && search.stringValue.isEmpty)
+      precondition(findButton(panel.view) { $0.toolTip == localized("Test nodes in this group") } != nil)
       precondition(panel.preferredContentSize.width == initialSize.width)
       precondition(panel.goBack() && !panel.goBack())
       openProxy()
@@ -185,6 +192,11 @@ private final class ControllerFixture: URLProtocol {
     fixture.selectNode(group: "Proxy", node: "jp") { confirmed = true }
     try await waitForAction(fixture)
     precondition(confirmed && fixture.proxies["Proxy"]?.now == "jp")
+    fixture.testExits(group: "Proxy")
+    precondition(!fixture.busy && fixture.testing)
+    fixture.selectNode(group: "Proxy", node: "jp")
+    precondition(fixture.busy && !fixture.testing)
+    try await waitForAction(fixture)
     fixture.testExits(group: "Proxy")
     try await waitForAction(fixture)
     precondition(fixture.actionStatus == localized("Latencies updated"))
@@ -269,16 +281,20 @@ private final class ControllerFixture: URLProtocol {
     let measured = try decode(Outbound.self, #"{"type":"Trojan","history":[{"delay":131}]}"#)
     precondition(measured.delay == 131)
     precondition(isIPAddress("192.168.1.20") && isIPAddress("fe80::1%en0") && !isIPAddress("not-an-ip"))
+    let quick = quickNodes(["Auto", "hk-01", "香港 02", "JP-Tokyo", "🇸🇬 Singapore", "🇹🇼 Taiwan"], selected: "香港 02")
+    precondition(quick.map { $0.1 } == ["Auto", "HK", "JP", "SG", "TW"] && quick[1].0 == "香港 02")
+    precondition(menuNodeName("🇭🇰 香港 01") == "HK 香港 01")
     var flows = Flows()
     for (index, data) in [fixtures, second].enumerated() {
       flows.ingest(
-        try decode(Snapshot.self, data).connections!, at: Double(index), proxies: out.proxies)
+        try decode(Snapshot.self, data).connections!, at: Double(index))
     }
-    precondition(flows.rows["a"]?.rate.down == 80 && flows.rows["a"]?.isProxy == false)
-    precondition(flows.rows["b"]?.isProxy == true)
-    flows.ingest([], at: 2, proxies: [:])
+    precondition(flows.rows["a"]?.rate.down == 80 && flows.rows["a"]?.isProxy(in: out.proxies) == false)
+    precondition(flows.rows["b"]?.isProxy(in: out.proxies) == true)
+    flows.ingest([], at: 2)
     precondition(flows.rows["a"]?.rate == Rate())
-    flows.ingest([], at: 46, proxies: [:])
+    precondition(flows.rows["b"]?.isProxy(in: [:]) == false && flows.rows["b"]?.isProxy(in: out.proxies) == true)
+    flows.ingest([], at: 46)
     precondition(flows.rows.isEmpty)
     var peers = Peers()
     let sample =
