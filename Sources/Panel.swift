@@ -481,7 +481,13 @@ private func regionCode(_ tag: String) -> String? {
     pin(outer, to: base, x: 14, y: 12)
     applyAppearance()
     let mark = Surface(Ink.tile, 8)
-    pin(symbol("square.2.layers.3d", 19, color: .labelColor), to: mark, x: 5, y: 4)
+    let logo = NSImageView()
+    logo.image = Bundle.main.image(forResource: "MenuIcon")?.copy() as? NSImage
+    logo.image?.isTemplate = true
+    logo.imageScaling = .scaleProportionallyUpOrDown
+    logo.contentTintColor = .labelColor
+    pin(logo, to: mark, x: 5, y: 5)
+    mark.widthAnchor.constraint(equalToConstant: 30).isActive = true
     mark.heightAnchor.constraint(equalToConstant: 30).isActive = true
     let brand = column(0)
     brand.addArrangedSubview(label("Hopiris", size: 16, weight: .bold))
