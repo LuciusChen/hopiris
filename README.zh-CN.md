@@ -10,6 +10,8 @@ Hopiris 是 sing-box 的独立 macOS 菜单栏应用。点开菜单栏即可查�
 
 在安装了 Xcode 或 Command Line Tools 的 Mac 上运行以下命令。最低运行系统为 macOS 13。
 
+使用 Xcode 构建或归档时，打开 `Hopiris.xcodeproj`，选择 `Hopiris` scheme。
+
 ```sh
 git clone https://github.com/LuciusChen/hopiris.git
 cd hopiris

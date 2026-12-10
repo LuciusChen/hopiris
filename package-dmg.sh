@@ -26,6 +26,11 @@ mkdir -p "$volume/Source"
 ditto "$out/Hopiris.app" "$volume/Hopiris.app"
 ln -s /Applications "$volume/Applications"
 cp -R Sources Resources Artwork Tests Info.plist LICENSE NOTICE README.md README.zh-CN.md build.sh package-dmg.sh "$volume/Source/"
+project=Hopiris.xcodeproj
+schemes=xcshareddata/xcschemes
+mkdir -p "$volume/Source/$project/$schemes"
+cp "$project/project.pbxproj" "$volume/Source/$project/"
+cp "$project/$schemes/Hopiris.xcscheme" "$volume/Source/$project/$schemes/"
 
 hdiutil create -quiet -fs HFS+ -volname Hopiris -srcfolder "$volume" -format UDZO "$stage/$filename"
 mkdir "$mountpoint"

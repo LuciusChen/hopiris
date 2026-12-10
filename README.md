@@ -10,6 +10,8 @@ A native macOS menu bar companion for sing-box. See which app opened a connectio
 
 Build on a Mac with Xcode or the Command Line Tools installed. Hopiris runs on macOS 13 or later.
 
+For an Xcode build or archive, open `Hopiris.xcodeproj` and select the `Hopiris` scheme.
+
 ```sh
 git clone https://github.com/LuciusChen/hopiris.git
 cd hopiris
