@@ -4,6 +4,8 @@ Hopiris 是 sing-box 的独立 macOS 菜单栏应用。点开菜单栏即可查�
 
 [English](README.md)
 
+<img src="Artwork/overview-zh-Hans.png" width="404" alt="Hopiris 概览，显示出口节点、Tailscale 直连、上下行速率和最近连接（示例数据）">
+
 ## 开始使用
 
 在安装了 Xcode 或 Command Line Tools 的 Mac 上运行以下命令。最低运行系统为 macOS 13。

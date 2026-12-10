@@ -4,6 +4,8 @@ A native macOS menu bar companion for sing-box. See which app opened a connectio
 
 [简体中文](README.zh-CN.md)
 
+<img src="Artwork/overview-en.png" width="404" alt="Hopiris overview with outbound nodes, a direct Tailscale peer, traffic rates, and recent connections (sample data)">
+
 ## Getting started
 
 Build on a Mac with Xcode or the Command Line Tools installed. Hopiris runs on macOS 13 or later.
