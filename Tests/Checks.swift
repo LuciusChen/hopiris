@@ -103,14 +103,20 @@ private final class ControllerFixture: URLProtocol {
           cat "$(dirname "$0")/status.json"
           exit \(state == "Running" ? 0 : 1)
           """
-        let status = #"{"BackendState":"\#(state)","Peer":{"remote":{"HostName":"router","Online":true,"TailscaleIPs":["100.64.0.2"],"PrimaryRoutes":["192.168.0.0/24"]},"phone":{"HostName":"sleeping-phone","Online":false}}}"#
+        let status = #"""
+          {"BackendState":"\#(state)","Self":{"HostName":"Studio Mac","OS":"macOS","TailscaleIPs":["100.64.0.1"],"DNSName":"studio.example.ts.net."},
+           "Peer":{"remote":{"HostName":"router","OS":"linux","Online":true,"TailscaleIPs":["100.64.0.2"],"DNSName":"router.example.ts.net.","PrimaryRoutes":["192.168.0.0/24"]},
+                   "mobile":{"HostName":"iPhone","OS":"iOS","Online":true,"TailscaleIPs":["100.64.0.3"],"DNSName":"iphone.example.ts.net."},
+                   "phone":{"HostName":"sleeping-phone","Online":false,"LastSeen":"2026-12-04T09:00:00Z"}}}
+          """#
         try status.write(to: statusFile, atomically: true, encoding: .utf8)
         try fixture.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
       }
       let defaults = UserDefaults.standard
-      let previous = ["mergePeers", "autoDetectTailscale", "port", "httpProxyPort"].map { ($0, defaults.object(forKey: $0)) }
+      let previous = ["mergePeers", "autoDetectTailscale", "port", "httpProxyPort", "preferredPeer"].map { ($0, defaults.object(forKey: $0)) }
       defer { for (key, value) in previous { defaults.set(value, forKey: key) } }
+      defaults.removeObject(forKey: "preferredPeer")
       defaults.set(true, forKey: "autoDetectTailscale")
       defaults.set(false, forKey: "mergePeers")
       let monitor = Monitor(key: "", configuration: session, locateTailscale: {
@@ -216,15 +222,30 @@ private final class ControllerFixture: URLProtocol {
         }
         if tailState == "Running" && secondary {
           button("Tailnet")!.performClick(nil)
+          func peerButton(_ title: String) -> NSButton? {
+            findButton(panel.view) { $0.accessibilityLabel() == title }
+          }
+          let size = panel.preferredContentSize
+          precondition(labels(panel.view).contains(localized("%ld online", 2)))
+          precondition(labels(panel.view).contains("router.example.ts.net") && !labels(panel.view).contains("iphone.example.ts.net"))
+          let route = args.contains("--derp") ? "DERP · HKG" : localized("Direct")
+          precondition(button(route + " · 4 ms") != nil && button(localized("Probe")) != nil)
+          precondition(button("ssh")?.toolTip == localized("Copy") + " ssh 100.64.0.2")
+          precondition(findButton(panel.view) { $0.toolTip == localized("Copy") + " studio.example.ts.net" } != nil)
+          peerButton("iPhone")!.performClick(nil)
+          precondition(monitor.peerID == "mobile" && labels(panel.view).contains("iphone.example.ts.net"))
+          precondition(!labels(panel.view).contains("router.example.ts.net") && panel.preferredContentSize == size)
           let offline = button(localized("Offline devices (%ld)", 1))!
           offline.performClick(nil)
-          let offlineCard = button("sleeping-phone")!.superview!.superview!.superview!
+          let offlineCard = peerButton("sleeping-phone")!.superview!
           offline.performClick(nil)
-          precondition(offlineCard.superview == nil, "Collapsed offline cards must be released from the list")
+          precondition(offlineCard.superview == nil && peerButton("sleeping-phone") == nil, "Collapsed offline cards must be removed from the list")
+          let onlineList = peerButton("router")!.superview!.superview as! NSStackView
           button(localized("Overview"))!.performClick(nil)
           try #"{"BackendState":"Running","Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
           for _ in 0..<100 where monitor.peerID != nil { try await Task.sleep(nanoseconds: 50_000_000) }
           precondition(monitor.peerID == nil && monitor.probes.isEmpty && labels(panel.view).contains(localized("No peers")), "Removing the last peer must clear its probe and update the card")
+          precondition(onlineList.arrangedSubviews.isEmpty, "A hidden Tailnet must release surplus cards when peers disappear")
         }
         if installed && tailState != "Running" {
           precondition(labels(panel.view).contains(localized("Disconnected")))

@@ -318,6 +318,17 @@ struct PeerSample: Decodable {
 struct PeerInfo: Decodable, Equatable {
   let HostName: String?, DNSName: String?, TailscaleIPs: [String]?, PrimaryRoutes: [String]?
   var Online: Bool? = nil, ID: String? = nil, PublicKey: String? = nil, LastSeen: String? = nil
+  var OS: String? = nil
+  var tailDNS: String? { DNSName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+  var deviceSymbol: String {
+    switch OS?.lowercased() {
+    case "ios", "android": return "smartphone"
+    case "macos", "darwin": return "laptopcomputer"
+    case "windows": return "desktopcomputer"
+    case "linux", "freebsd": return "server.rack"
+    default: return "network"
+    }
+  }
   var dnsLabel: String? { DNSName?.split(separator: ".").first.map(String.init) }
   var lastSeenDate: Date? {
     guard let LastSeen, !LastSeen.hasPrefix("0001-") else { return nil }

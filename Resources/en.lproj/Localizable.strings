@@ -132,3 +132,9 @@
 "Reachable" = "Reachable";
 "Not measured" = "Not measured";
 "System interface" = "System interface";
+"Peers" = "Peers";
+"%ld online" = "%ld online";
+"Probe" = "Probe";
+"Last probe %@" = "Last probe %@";
+"Subnet" = "Subnet";
+"Sign in to Tailscale" = "Sign in to Tailscale";

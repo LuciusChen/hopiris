@@ -104,7 +104,8 @@ private final class PanelScrollView: NSScrollView {
 }
 
 private class Surface: NSView {
-  let paint: NSColor, radius: CGFloat
+  var paint: NSColor { didSet { if paint != oldValue { needsDisplay = true } } }
+  let radius: CGFloat
   init(_ paint: NSColor, _ radius: CGFloat = 0) {
     self.paint = paint
     self.radius = radius
@@ -329,38 +330,135 @@ private final class Sparkline: NSView {
   }
 }
 
-@MainActor private final class PeerCard {
-  let content = column(4)
-  lazy var view = boxed(content)
-  let title = FlatButton("", symbol: "circle"), probe = FlatButton(localized("Test"), symbol: "wave.3.right")
-  let status = label("", size: 10), host = label("", size: 13, weight: .semibold)
-  let lastSeen = label("", size: 10), routes = label("", size: 11), caption = label("", size: 12, weight: .semibold)
-  let ip = label("", size: 11, numeric: true), dns = label("", size: 11, numeric: true)
-  init(local: Bool, copy: @escaping (String) -> Void) {
-    caption.textColor = Ink.muted
-    if local {
-      let name = label(localized("This Mac"), size: 12, weight: .semibold)
-      name.textColor = Ink.muted
-      fill(line([name, space(), status]), in: content)
-      fill(host, in: content)
-    } else {
-      title.imagePosition = .imageLeading
-      fill(line([title, space(), status, probe]), in: content)
+// Copy controls stay separate from the card's selection target, including for keyboard users.
+@MainActor private final class AddressActions {
+  let ip = FlatButton("IP"), dns = FlatButton("DNS"), ssh = FlatButton("ssh")
+  lazy var view = line([ip, dns, ssh], gap: 4)
+  let copy: (String) -> Void
+  init(copy: @escaping (String) -> Void) {
+    self.copy = copy
+    for b in [ip, dns, ssh] {
+      b.font = .systemFont(ofSize: 10, weight: .semibold)
+      b.contentTintColor = Ink.tileText
     }
-    for field in local ? [ip] : [ip, dns] {
-      let button = FlatButton("", symbol: "doc.on.doc", help: localized("Copy")) { copy(field.stringValue) }
-      fill(line([field, space(), button]), in: content)
-    }
-    if !local { for field in [lastSeen, routes, caption] { fill(field, in: content) } }
   }
-  func address(_ field: NSTextField, _ text: String?) {
-    let row = field.superview as? NSStackView
-    row?.isHidden = text?.isEmpty != false
-    guard let text, !text.isEmpty, field.stringValue != text else { return }
-    field.stringValue = text
-    let button = row?.arrangedSubviews.last
-    button?.toolTip = localized("Copy") + " " + text
-    button?.setAccessibilityLabel(button?.toolTip)
+  func update(ip address: String?, dns name: String?, showSSH: Bool = false) {
+    let command = showSSH ? address.flatMap { isIPAddress($0) ? "ssh " + $0 : nil } : nil
+    for (button, value) in [(ip, address), (dns, name), (ssh, command)] {
+      button.isHidden = value?.isEmpty != false
+      button.toolTip = value.map { localized("Copy") + " " + $0 }
+      button.setAccessibilityLabel(button.toolTip)
+      button.run = value.map { value in { [copy] in copy(value) } }
+    }
+  }
+}
+
+private class InteractiveTile: NSView {
+  let button = FlatButton()
+  var tone: NSColor? { didSet { if tone != oldValue { needsDisplay = true } } }
+  var dim = false { didSet { if dim != oldValue { needsDisplay = true } } }
+
+  init() {
+    super.init(frame: .zero)
+    pin(button, to: self)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  // The copy control and the card action are independent mouse and keyboard targets.
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let hit = super.hitTest(point) else { return nil }
+    return hit as? NSButton ?? button
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.6, dy: 0.6), xRadius: 13, yRadius: 13)
+    (dim ? Ink.tile.withAlphaComponent(0.34) : Ink.tile).setFill()
+    path.fill()
+    if let tone {
+      NSGradient(starting: tone.withAlphaComponent(0.24), ending: tone.withAlphaComponent(0.06))?.draw(in: path, angle: -30)
+    }
+    (tone?.withAlphaComponent(0.4) ?? Ink.hair).setStroke()
+    if dim { path.setLineDash([3, 2], count: 2, phase: 0) }
+    path.lineWidth = 0.75
+    path.stroke()
+  }
+}
+
+private final class PeerCard: InteractiveTile {
+  let probe = FlatButton()
+  private let name = label("", size: 13, weight: .semibold), glyph = symbol("network", 14)
+  private let pinned = TileBadge(), subnet = label("", size: 10, weight: .medium)
+  private let ip = label("", size: 11), dns = label("", size: 10), note = label("", size: 10)
+  private let well = Surface(.clear, 8), addressRow = line(gap: 2), actions: AddressActions
+  init(copy: @escaping (String) -> Void) {
+    actions = AddressActions(copy: copy)
+    super.init()
+    pinned.stringValue = localized("Overview")
+    let identity = column(0)
+    identity.addArrangedSubview(line([name, pinned], gap: 5))
+    identity.addArrangedSubview(subnet)
+    let icon = Surface(Ink.muted.withAlphaComponent(0.1), 7)
+    pin(glyph, to: icon, x: 6, y: 4)
+    icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+    probe.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+    probe.setContentCompressionResistancePriority(.init(760), for: .horizontal)
+    let content = column(5)
+    fill(line([icon, identity, space(), probe], gap: 7), in: content)
+    let address = column(1)
+    ip.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+    dns.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+    for field in [ip, dns] { address.addArrangedSubview(field) }
+    for view in [address, space(), actions.view] { addressRow.addArrangedSubview(view) }
+    pin(addressRow, to: well)
+    fill(well, in: content)
+    fill(note, in: content)
+    pin(content, to: self, x: 10, y: 8)
+    dns.textColor = Ink.tileText
+    subnet.textColor = Ink.tileText
+    note.textColor = Ink.muted
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  func update(_ peer: PeerInfo, title: String, selected: Bool, sample: ProbeResult?,
+    sampledAt: Date?, probing: Bool, canProbe: Bool) {
+    let offline = peer.Online == false
+    dim = offline
+    tone = selected && !offline ? Ink.accent : nil
+    name.stringValue = title
+    name.textColor = offline ? Ink.muted : .labelColor
+    button.setAccessibilityLabel(title)
+    button.setAccessibilityValue(selected ? localized("Overview") : nil)
+    button.toolTip = [localized("Show peer in overview"), peer.ID].compactMap { $0 }.joined(separator: "\n")
+    glyph.image = NSImage(systemSymbolName: peer.deviceSymbol, accessibilityDescription: nil)
+    glyph.contentTintColor = name.textColor
+    pinned.tint = Ink.tileText
+    pinned.isHidden = !selected
+    let routes = peer.PrimaryRoutes?.joined(separator: ", ") ?? ""
+    let lastSeen = peer.lastSeenDate.map { localized("Last seen %@", $0.formatted(date: .abbreviated, time: .shortened)) }
+    subnet.stringValue = offline && !selected ? lastSeen ?? localized("Offline")
+      : routes.isEmpty ? "" : localized("Subnet") + "  " + routes
+    subnet.toolTip = subnet.stringValue
+    subnet.isHidden = subnet.stringValue.isEmpty
+    let address = peer.TailscaleIPs?.first, hostname = peer.tailDNS
+    ip.stringValue = address ?? ""
+    ip.isHidden = ip.stringValue.isEmpty
+    dns.stringValue = hostname ?? ""
+    dns.toolTip = hostname
+    dns.isHidden = !selected || dns.stringValue.isEmpty
+    actions.update(ip: address, dns: hostname, showSSH: selected && !offline)
+    addressRow.edgeInsets = selected ? NSEdgeInsets(top: 4, left: 7, bottom: 4, right: 7)
+      : NSEdgeInsets(top: 0, left: 33, bottom: 0, right: 0)
+    well.paint = selected ? Ink.tint.withAlphaComponent(0.64) : .clear
+    well.isHidden = (offline && !selected) || (address == nil && hostname == nil)
+    probe.isHidden = offline
+    probe.isEnabled = canProbe
+    let result = sample.map { $0.displayRoute + " · " + $0.latency }
+    probe.title = probing ? localized("Probing…") : result ?? localized(sampledAt == nil ? "Probe" : "Probe failed")
+    let warning = sample?.isDERP == true || (sampledAt != nil && sample == nil)
+    probe.contentTintColor = probing ? Ink.accent : warning ? Ink.warning : Ink.tileText
+    probe.toolTip = localized("Peer probe")
+    probe.setAccessibilityLabel([title, localized("Peer probe"), probe.title].joined(separator: " · "))
+    note.stringValue = offline ? lastSeen ?? localized("Offline")
+      : sampledAt.map { localized("Last probe %@", $0.formatted(date: .omitted, time: .standard)) } ?? localized("Awaiting probe")
+    note.isHidden = !selected
   }
 }
 
@@ -512,10 +610,9 @@ private final class TileBadge: NSTextField {
   }
 }
 
-private final class RouteTile: NSView {
+private final class RouteTile: InteractiveTile {
   enum Style { case wide, primary, outbound, peer, compact }
   private(set) var style: Style?
-  let button = FlatButton()
   private lazy var copy = FlatButton("", symbol: "doc.on.doc", help: localized("Copy"))
   let caption = label("", size: 10, weight: .semibold), name = label("")
   let detail = label("", size: 10, numeric: true), metric = label("", size: 20, weight: .bold, numeric: true)
@@ -529,12 +626,8 @@ private final class RouteTile: NSView {
     return stack
   }()
   private var content: NSView?
-  var tone: NSColor? { didSet { if tone != oldValue { needsDisplay = true } } }
-  var dim = false { didSet { if dim != oldValue { needsDisplay = true } } }
-
-  init() {
-    super.init(frame: .zero)
-    pin(button, to: self)
+  override init() {
+    super.init()
     name.lineBreakMode = .byTruncatingTail
     name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     for field in [caption, detail, note, address] { field.textColor = Ink.tileText }
@@ -602,24 +695,6 @@ private final class RouteTile: NSView {
     button.setAccessibilityLabel([caption.stringValue, name.stringValue, help].joined(separator: " · "))
     button.run = run
   }
-
-  // The copy control and the card action are independent mouse and keyboard targets.
-  override func hitTest(_ point: NSPoint) -> NSView? {
-    guard let hit = super.hitTest(point) else { return nil }
-    return hit as? NSButton ?? button
-  }
-  override func draw(_ dirtyRect: NSRect) {
-    let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.6, dy: 0.6), xRadius: 13, yRadius: 13)
-    (dim ? Ink.tile.withAlphaComponent(0.34) : Ink.tile).setFill()
-    path.fill()
-    if let tone {
-      NSGradient(starting: tone.withAlphaComponent(0.24), ending: tone.withAlphaComponent(0.06))?.draw(in: path, angle: -30)
-    }
-    (tone?.withAlphaComponent(0.4) ?? Ink.hair).setStroke()
-    if dim { path.setLineDash([3, 2], count: 2, phase: 0) }
-    path.lineWidth = 0.75
-    path.stroke()
-  }
 }
 
 private let cardInset: CGFloat = 7
@@ -649,9 +724,20 @@ private let cardInset: CGFloat = 7
   private var heroWidth: NSLayoutConstraint?
   private let peerOptions = column(6)
   private let stateLabel = label("", size: 10, weight: .medium)
-  private let strip = Surface(Ink.tile, 11), choiceList = column(3)
-  private lazy var localCard = makePeerCard(local: true)
-  private let peerHint = label(""), onlineList = column(3), offlineList = column(3)
+  private let strip = Surface(Ink.tile, 11), choiceList = column(8)
+  private lazy var localActions = AddressActions { [weak self] in self?.copyValue($0) }
+  private let localName = label("", size: 12.5, weight: .semibold), localAddress = label("", size: 10.5, numeric: true)
+  private let localDot = symbol("circle.fill", 6), peerCount = TileBadge()
+  private lazy var localStrip: NSView = {
+    let identity = column(1)
+    identity.addArrangedSubview(line([localName, localDot], gap: 3))
+    identity.addArrangedSubview(localAddress)
+    localAddress.textColor = Ink.tileText
+    let strip = Surface(Ink.tint.withAlphaComponent(0.60), 11)
+    pin(line([symbol("laptopcomputer", 19, color: .labelColor), identity, space(), localActions.view], gap: 8), to: strip, x: 10, y: 7)
+    return strip
+  }()
+  private let peerHint = label(""), onlineList = column(7), offlineList = column(1)
   private let offlineToggle = FlatButton("", symbol: "chevron.right")
   private var remoteCards: [PeerCard] = []
   private let search = NSSearchField(), pause = FlatButton("", symbol: "pause", help: localized("Pause list"))
@@ -1016,7 +1102,12 @@ private let cardInset: CGFloat = 7
           self?.showOffline.toggle()
           self?.updateList(resetScroll: false)
         }
-        for v in [localCard.view, peerHint, onlineList, offlineToggle, offlineList] { fill(v, in: choiceList) }
+        peerCount.tint = Ink.tileText
+        offlineToggle.contentTintColor = Ink.muted
+        let section = line([heading(localized("Peers")), peerCount, space()], gap: 5)
+        for v in [localStrip, section, peerHint, onlineList] { fill(v, in: choiceList) }
+        choiceList.addArrangedSubview(offlineToggle)
+        fill(offlineList, in: choiceList)
       }
       fill(choiceList, in: body)
     case .nodeInfo(let group, let tag):
@@ -1165,6 +1256,11 @@ private let cardInset: CGFloat = 7
     let routes = change == .all || change == .routes
     let peers = change == .all || change == .peers
     let connections = change == .all || change == .connections || (change == .routes && filter == "proxy")
+    if peers && currentPage != .peers && !remoteCards.isEmpty {
+      let devices = monitor.peers.items.values
+      let visible = showOffline ? devices.count : devices.lazy.filter { $0.Online != false }.prefix(remoteCards.count).count
+      trimPeerCards(to: visible)
+    }
     if routes { updateModes() }
     let previousCount = listed.count
     switch currentPage {
@@ -1340,14 +1436,13 @@ private let cardInset: CGFloat = 7
     tail.caption.stringValue = "Tailscale"
     tail.route.stringValue = route
     tail.dim = monitor.peers.backend != "Running" || peer?.Online == false
-    let color: NSColor? = result?.isDERP == true ? Ink.warning : route == localized("Direct") ? Ink.green : nil
-    tail.tone = tall || result?.isDERP == true ? color : nil
-    tail.route.tint = tail.tone
+    let warning = !tail.dim && (result?.isDERP == true || (sample != nil && result == nil))
+    tail.route.tint = warning ? Ink.warning : nil
     tail.name.stringValue = tall ? peerName : [peerName, result?.latency].compactMap { $0 }.joined(separator: "  ·  ")
     tail.name.textColor = tail.dim ? Ink.tileText : .labelColor
     tail.metric.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
     tail.metric.stringValue = result?.latency ?? ""
-    tail.metric.textColor = color ?? Ink.muted
+    tail.metric.textColor = tail.route.tint ?? Ink.tileText
     tail.note.stringValue = peer?.PrimaryRoutes?.first ?? ""
     tail.note.isHidden = tail.note.stringValue.isEmpty
     if tall { tail.showAddress(peer?.TailscaleIPs?.first) { [weak self] in self?.copyValue($0) } }
@@ -1615,22 +1710,30 @@ private let cardInset: CGFloat = 7
     default: break
     }
   }
-  private func makePeerCard(local: Bool = false) -> PeerCard {
-    PeerCard(local: local) { [weak self] in self?.copyValue($0) }
-  }
   private func trimPeerCards(to count: Int) {
-    while remoteCards.count > count { remoteCards.removeLast().view.removeFromSuperview() }
+    while remoteCards.count > count { remoteCards.removeLast().removeFromSuperview() }
+    if count == 0 { remoteCards.removeAll(keepingCapacity: false) }
   }
   private func refreshPeerList() {
     let peers = monitor.peers, selected = monitor.peerID
-    localCard.view.isHidden = peers.backend == nil
-    localCard.status.stringValue = peers.backend == "Running" ? localized("Client running") : peers.backend ?? ""
-    localCard.host.stringValue = peers.local?.HostName ?? peers.local?.dnsLabel ?? ""
-    localCard.host.isHidden = localCard.host.stringValue.isEmpty
-    localCard.address(localCard.ip, peers.localIP)
+    localStrip.isHidden = peers.backend == nil
+    localName.stringValue = peers.local?.HostName ?? peers.local?.dnsLabel ?? localized("This Mac")
+    let running = peers.backend == "Running"
+    switch peers.backend {
+    case "Running": localAddress.stringValue = peers.localIP ?? localized("Client running")
+    case "Stopped": localAddress.stringValue = localized("Disconnected")
+    case "NeedsLogin": localAddress.stringValue = localized("Sign in to Tailscale")
+    default: localAddress.stringValue = peers.backend ?? ""
+    }
+    localDot.contentTintColor = running ? Ink.green : Ink.muted
+    localStrip.toolTip = localized("This Mac") + " · " + (running ? localized("Client running") : localAddress.stringValue)
+    localActions.update(ip: peers.localIP, dns: peers.local?.tailDNS)
     let sorted = monitor.sortedPeers
     let online = sorted.filter { peers.items[$0]?.Online != false }, offline = sorted.filter { peers.items[$0]?.Online == false }
     let names = Dictionary(grouping: peers.items.values, by: { $0.HostName?.lowercased() ?? "" })
+    let count = online.lazy.filter { peers.items[$0]?.Online == true }.count
+    peerCount.stringValue = localized("%ld online", count)
+    peerCount.isHidden = count == 0
     peerHint.stringValue = monitor.peerStatus
     peerHint.isHidden = !sorted.isEmpty
     onlineList.isHidden = online.isEmpty
@@ -1644,35 +1747,24 @@ private let cardInset: CGFloat = 7
     for (index, id) in visible.enumerated() {
       let active = index < online.count
       guard let peer = peers.items[id] else { continue }
-      if index == remoteCards.count { remoteCards.append(makePeerCard()) }
+      if index == remoteCards.count {
+        remoteCards.append(PeerCard { [weak self] in self?.copyValue($0) })
+      }
       let card = remoteCards[index], stack = active ? onlineList : offlineList
-      if card.view.superview !== stack {
-        card.view.removeFromSuperview()
-        stack.insertArrangedSubview(card.view, at: active ? index : index - online.count)
-        card.view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+      if card.superview !== stack {
+        card.removeFromSuperview()
+        stack.insertArrangedSubview(card, at: active ? index : index - online.count)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
       }
       let sameName = names[peer.HostName?.lowercased() ?? ""]?.count ?? 0
       let name = sameName > 1 || peer.HostName == peers.local?.HostName
         ? peer.dnsLabel ?? peer.HostName : peer.HostName ?? peer.dnsLabel
-      card.title.title = name ?? peer.TailscaleIPs?.first ?? localized("Unknown peer")
-      card.title.setAccessibilityLabel(card.title.title)
-      card.title.toolTip = [localized("Show peer in overview"), peer.ID.map { "ID · " + $0 }].compactMap { $0 }.joined(separator: "\n")
-      card.title.image = NSImage(systemSymbolName: selected == id ? "checkmark.circle.fill" : "circle", accessibilityDescription: nil)
-      card.title.run = { [weak self] in self?.monitor.selectPeer(id) }
-      card.probe.run = { [weak self] in self?.monitor.probe(id) }
-      card.probe.isEnabled = active && monitor.probingPeer == nil
-      card.status.stringValue = peer.Online.map { localized($0 ? "Online" : "Offline") } ?? "—"
-      card.address(card.ip, peer.TailscaleIPs?.first)
-      card.address(card.dns, peer.DNSName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")))
-      card.lastSeen.stringValue = active ? "" : peer.lastSeenDate.map { localized("Last seen %@", $0.formatted(date: .abbreviated, time: .shortened)) } ?? ""
-      card.lastSeen.isHidden = card.lastSeen.stringValue.isEmpty
-      card.routes.stringValue = peer.PrimaryRoutes?.joined(separator: ", ") ?? ""
-      card.routes.isHidden = card.routes.stringValue.isEmpty
       let sample = monitor.probes[id]
-      card.caption.isHidden = !active
-      card.caption.stringValue = monitor.probingPeer == id ? localized("Probing…")
-        : sample?.result.map { [$0.displayRoute, $0.latency, $0.time.formatted(date: .omitted, time: .standard)].joined(separator: "  ·  ") }
-          ?? localized(sample == nil ? "Awaiting probe" : "Probe failed")
+      card.update(peer, title: name ?? peer.TailscaleIPs?.first ?? localized("Unknown peer"),
+        selected: selected == id, sample: sample?.result, sampledAt: sample?.time,
+        probing: monitor.probingPeer == id, canProbe: active && monitor.probingPeer == nil)
+      card.button.run = { [weak self] in self?.monitor.selectPeer(id) }
+      card.probe.run = { [weak self] in self?.monitor.probe(id) }
     }
   }
   private func copyValue(_ value: String) {

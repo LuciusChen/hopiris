@@ -132,3 +132,9 @@
 "Reachable" = "可用";
 "Not measured" = "尚未測速";
 "System interface" = "系統主要介面";
+"Peers" = "對端裝置";
+"%ld online" = "%ld 台上線";
+"Probe" = "探測";
+"Last probe %@" = "上次探測 %@";
+"Subnet" = "子網";
+"Sign in to Tailscale" = "請登入 Tailscale";
