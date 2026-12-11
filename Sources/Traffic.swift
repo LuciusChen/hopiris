@@ -45,6 +45,8 @@ struct Rate: Equatable {
 }
 
 func speed(_ bytes: Double, compact: Bool = false) -> String {
+  if compact && bytes < 1000 { return bytes > 0 ? "<1K" : "0K" }
+  if !compact && bytes > 0 && bytes < 1 { return "<1 B/s" }
   let units = compact ? ["B", "K", "M", "G", "T"] : ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"]
   var n = max(0, bytes)
   var i = 0
@@ -216,10 +218,6 @@ func flagCode(_ character: Character) -> String? {
   return String(scalars.map { Character(UnicodeScalar($0.value - 0x1F1E6 + 65)!) })
 }
 
-func menuNodeName(_ tag: String) -> String {
-  tag.map { flagCode($0) ?? String($0) }.joined()
-}
-
 func regionCode(_ tag: String) -> String? {
   if let code = tag.lazy.compactMap(flagCode).first { return code }
   let tokens = tag.uppercased().split { !$0.isLetter }
@@ -231,13 +229,13 @@ func regionCode(_ tag: String) -> String? {
 }
 
 // Each region gets one shortcut. Keep its selected node as the representative.
-func quickNodes(_ options: [String], selected: String?) -> [(String, String)] {
-  let selectedLabel = selected.flatMap(regionCode)
-  var labels = Set<String>(), result: [(String, String)] = []
+func quickNodes(_ options: [String], selected: String?) -> [String] {
+  let selectedRegion = selected.flatMap(regionCode)
+  var groups = Set<String>(), result: [String] = []
   for tag in options {
-    let label = regionCode(tag) ?? tag
-    guard labels.insert(label).inserted else { continue }
-    result.append((label == selectedLabel ? selected ?? tag : tag, label))
+    let group = regionCode(tag) ?? tag
+    guard groups.insert(group).inserted else { continue }
+    result.append(group == selectedRegion ? selected ?? tag : tag)
     if result.count == 5 { break }
   }
   return result

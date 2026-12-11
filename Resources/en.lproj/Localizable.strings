@@ -20,6 +20,7 @@
 "Sampling…" = "Sampling…";
 "Save" = "Save";
 "Settings" = "Settings";
+"Hopiris %@ · Build %@" = "Hopiris %@ · Build %@";
 "Standalone client unavailable" = "Standalone client unavailable";
 "Switching nodes…" = "Switching nodes…";
 "Testing URL latency…" = "Testing URL latency…";
@@ -40,7 +41,8 @@
 "Core log stream unavailable" = "Core log stream unavailable";
 "Destination" = "Destination";
 "Enter the HTTP or mixed inbound port to copy the command." = "Enter the HTTP or mixed inbound port to copy the command.";
-"Errors" = "Errors";
+"Retains up to 100 recent sing-box warnings and errors." = "Retains up to 100 recent sing-box warnings and errors.";
+"Alerts" = "Alerts";
 "Latencies updated" = "Latencies updated";
 "Local HTTP proxy port" = "Local HTTP proxy port";
 "Manual" = "Manual";

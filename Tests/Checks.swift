@@ -103,13 +103,13 @@ private final class ControllerFixture: URLProtocol {
           cat "$(dirname "$0")/status.json"
           exit \(state == "Running" ? 0 : 1)
           """
-        let status = #"{"BackendState":"\#(state)","Peer":{"remote":{"HostName":"router","Online":true,"TailscaleIPs":["100.64.0.2"],"PrimaryRoutes":["192.168.0.0/24"]}}}"#
+        let status = #"{"BackendState":"\#(state)","Peer":{"remote":{"HostName":"router","Online":true,"TailscaleIPs":["100.64.0.2"],"PrimaryRoutes":["192.168.0.0/24"]},"phone":{"HostName":"sleeping-phone","Online":false}}}"#
         try status.write(to: statusFile, atomically: true, encoding: .utf8)
         try fixture.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
       }
       let defaults = UserDefaults.standard
-      let previous = ["mergePeers", "autoDetectTailscale"].map { ($0, defaults.object(forKey: $0)) }
+      let previous = ["mergePeers", "autoDetectTailscale", "port", "httpProxyPort"].map { ($0, defaults.object(forKey: $0)) }
       defer { for (key, value) in previous { defaults.set(value, forKey: key) } }
       defaults.set(true, forKey: "autoDetectTailscale")
       defaults.set(false, forKey: "mergePeers")
@@ -215,6 +215,13 @@ private final class ControllerFixture: URLProtocol {
           }
         }
         if tailState == "Running" && secondary {
+          button("Tailnet")!.performClick(nil)
+          let offline = button(localized("Offline devices (%ld)", 1))!
+          offline.performClick(nil)
+          let offlineCard = button("sleeping-phone")!.superview!.superview!.superview!
+          offline.performClick(nil)
+          precondition(offlineCard.superview == nil, "Collapsed offline cards must be released from the list")
+          button(localized("Overview"))!.performClick(nil)
           try #"{"BackendState":"Running","Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
           for _ in 0..<100 where monitor.peerID != nil { try await Task.sleep(nanoseconds: 50_000_000) }
           precondition(monitor.peerID == nil && monitor.probes.isEmpty && labels(panel.view).contains(localized("No peers")), "Removing the last peer must clear its probe and update the card")
@@ -262,23 +269,71 @@ private final class ControllerFixture: URLProtocol {
           findButton(panel.view) { $0.toolTip == localized("Test nodes in this group") } != nil)
         precondition(findButton(panel.view) { $0.title == localized("Nodes") } != nil)
       }
+      func allViews(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(allViews) }
+      let window = NSWindow(contentRect: .init(origin: .zero, size: panel.preferredContentSize),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+      window.contentView = panel.view
+      let testHost = "matrix-client.matrix.org"
+      let testPath = "/Applications/Emacs.app/Contents/MacOS/libexec/emacs/aarch64-apple-darwin/Emacs"
+      let flow = Connection(id: "matrix", metadata: .init(host: testHost, destinationIP: nil, destinationPort: "443", network: "tcp", processPath: testPath),
+        chains: ["🇭🇰 香港 05", "Auto", "Proxy"], download: 100, upload: 20, rule: "DomainSuffix(matrix.org)", start: nil)
+      monitor.receiveConnections(Snapshot(connections: [flow]))
+      let windowSize = panel.preferredContentSize
       for title in [localized("Connections"), "Tailnet", localized("Nodes"), localized("Overview")] {
         let tab = findButton(panel.view) { $0.title == title }
         precondition(tab != nil)
         tab?.performClick(nil)
+        precondition(panel.preferredContentSize == windowSize, "Switching tabs resized the popover")
         if title == localized("Connections") {
           precondition(findButton(panel.view) { $0.toolTip == localized("Pause list") } != nil)
+          panel.view.layoutSubtreeIfNeeded()
+          let filter = findButton(panel.view) { $0.toolTip == localized("Filter by app") }!
+          let cell = filter.cell!
+          precondition(cell.imageRect(forBounds: filter.bounds).maxX <= cell.titleRect(forBounds: filter.bounds).minX)
+          let table = allViews(panel.view).compactMap { $0 as? NSTableView }.first { $0.identifier?.rawValue == "connections" }!
+          table.tableColumns[0].width = 100
+          let connection = findButton(panel.view) { $0.toolTip?.contains(testHost) == true }!
+          connection.performClick(nil)
+          panel.view.layoutSubtreeIfNeeded()
+          let detail = table.rowView(atRow: 1, makeIfNecessary: true)!
+          detail.layoutSubtreeIfNeeded()
+          let fields = allViews(detail).compactMap { $0 as? NSTextField }
+          let address = fields.first { $0.stringValue == testHost + ":443" }!
+          let client = fields.first { $0.stringValue == testPath }!
+          let key = fields.first { $0.stringValue == localized("Destination") }!
+          let card = address.superview!.superview!.superview!
+          let valueRect = address.convert(address.bounds, to: detail)
+          print("Expanded connection: row", detail.bounds, "card", card.bounds, "value", valueRect)
+          precondition(abs(card.bounds.width - table.bounds.width) <= 2, "Connection detail must span its table row")
+          precondition(key.frame.width >= ceil(key.intrinsicContentSize.width) - 1)
+          precondition(valueRect.width > table.bounds.width / 2 && valueRect.maxX <= table.bounds.width)
+          precondition(address.frame.height < 24 && detail.bounds.height < 250, "A one-line address must not inflate the expanded row")
+          precondition(client.frame.width == address.frame.width && client.isSelectable)
+          precondition(client.frame.height > address.frame.height, "Long process paths must wrap")
+          for field in fields {
+            let rect = field.convert(field.bounds, to: detail)
+            precondition(rect.minY >= 0 && rect.maxY <= detail.bounds.height + 1)
+          }
+          connection.performClick(nil)
+          panel.view.layoutSubtreeIfNeeded()
+          precondition(table.numberOfRows == 1)
         }
       }
-      func allViews(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(allViews) }
       let scrollViews = allViews(panel.view).compactMap { $0 as? NSScrollView }
       precondition(!scrollViews.isEmpty && scrollViews.allSatisfy { !$0.hasVerticalScroller && !$0.hasHorizontalScroller })
       findButton(panel.view) { $0.title == localized("Settings") }?.performClick(nil)
+      precondition(panel.preferredContentSize == windowSize)
+      if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+        let title = localized("Hopiris %@ · Build %@", version, build)
+        precondition(allViews(panel.view).contains { ($0 as? NSTextField)?.stringValue == title && !$0.isHiddenOrHasHiddenAncestor })
+      }
       let scroll = scrollViews[0]
-      let window = NSWindow(contentRect: .init(origin: .zero, size: panel.preferredContentSize),
-        styleMask: [.borderless], backing: .buffered, defer: false)
-      window.contentView = panel.view
       panel.view.layoutSubtreeIfNeeded()
+      let save = findButton(panel.view) { $0.title == localized("Save") }!
+      precondition(save.bezelColor != nil && save.keyEquivalent == "s" && !save.isDescendant(of: scroll))
+      save.performClick(nil)
+      precondition(allViews(panel.view).contains { ($0 as? NSTextField)?.stringValue == localized("Saved") && !$0.isHiddenOrHasHiddenAncestor })
       precondition(scroll.contentView.documentRect.height > scroll.contentView.bounds.height)
       let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -80, wheel2: 0, wheel3: 0)!
       scroll.scrollWheel(with: NSEvent(cgEvent: wheel)!)
@@ -294,15 +349,55 @@ private final class ControllerFixture: URLProtocol {
       precondition(scroll.contentView.bounds.minY == 0)
       precondition(panel.handleEscape() && search.stringValue.isEmpty)
       precondition(findButton(panel.view) { $0.toolTip == localized("Test nodes in this group") } != nil)
-      precondition(panel.preferredContentSize.width == initialSize.width)
+      precondition(panel.preferredContentSize == initialSize)
       precondition(panel.goBack() && !panel.goBack())
       openProxy()
+      panel.view.layoutSubtreeIfNeeded()
       let child = findButton(panel.view) { $0.toolTip?.hasPrefix("jp ·") == true }
       precondition(child != nil)
       child?.performClick(nil)
       try await waitForAction(monitor)
       precondition(monitor.proxies["Proxy"]?.now == "jp" && !panel.goBack())
       precondition(findButton(panel.view) { $0.title == localized("Copy proxy env") } != nil)
+      // Exercise the same size propagation used by the menu-bar popover.
+      window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 50, height: 20))
+      window.orderBack(nil)
+      let popover = NSPopover()
+      popover.animates = false
+      popover.contentViewController = panel
+      let anchor = window.contentView!
+      popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+      defer { popover.close(); window.orderOut(nil) }
+      let overviewSize = panel.preferredContentSize
+      let samples = (0..<8).map { index in
+        Connection(id: "client-\(index)", metadata: flow.metadata, chains: flow.chains,
+          download: 120, upload: 20, rule: flow.rule, start: nil)
+      }
+      monitor.receiveConnections(Snapshot(connections: samples))
+      panel.refresh(.traffic)
+      panel.view.layoutSubtreeIfNeeded()
+      let recentTable = allViews(scroll).compactMap { $0 as? NSTableView }.first { $0.identifier?.rawValue == "connections" }!
+      precondition(panel.view.window?.makeFirstResponder(recentTable) == true)
+      precondition(recentTable.focusRingType == .none, "Focusing the connection list must not outline the entire table")
+      let allConnections = findButton(panel.view) { $0.title == localized("All connections") }!
+      let buttonRect = allConnections.convert(allConnections.bounds, to: scroll.contentView)
+      print("Overview", panel.preferredContentSize, "viewport", scroll.contentView.bounds, "All connections", buttonRect)
+      precondition(popover.isShown && panel.view.bounds.size == overviewSize)
+      precondition(scroll.contentView.bounds.contains(buttonRect), "All connections is clipped at the bottom of Overview")
+      precondition(panel.preferredContentSize == overviewSize, "Live connection rows resized the window")
+      panel.prepareToShow(availableHeight: 420)
+      panel.view.layoutSubtreeIfNeeded()
+      precondition(panel.view.bounds.height == 420 && scroll.contentSize.height < scroll.contentView.documentRect.height)
+      let toBottom = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -900, wheel2: 0, wheel3: 0)!
+      scroll.scrollWheel(with: NSEvent(cgEvent: toBottom)!)
+      precondition(scroll.contentView.bounds.contains(buttonRect), "The last button must be reachable on short screens")
+      panel.prepareToShow(availableHeight: 800)
+      panel.view.layoutSubtreeIfNeeded()
+      precondition(panel.view.bounds.size == overviewSize && scroll.contentView.bounds.contains(buttonRect))
+      findButton(panel.view) { $0.toolTip == localized("Pause list") }!.performClick(nil)
+      panel.resetNavigation()
+      panel.refresh()
+      precondition(findButton(panel.view) { $0.toolTip == localized("Pause list") } != nil, "A reopened overview must show live connections")
       print(
         "Verified hidden scrollbars, wheel scrolling, four tabs, back navigation and node selection at",
         panel.preferredContentSize)
@@ -432,9 +527,9 @@ private final class ControllerFixture: URLProtocol {
     let measured = try decode(Outbound.self, #"{"type":"Trojan","history":[{"delay":131}]}"#)
     precondition(measured.delay == 131)
     precondition(isIPAddress("192.168.1.20") && isIPAddress("fe80::1%en0") && !isIPAddress("not-an-ip"))
-    let quick = quickNodes(["Auto", "hk-01", "香港 02", "JP-Tokyo", "🇸🇬 Singapore", "🇹🇼 Taiwan"], selected: "香港 02")
-    precondition(quick.map { $0.1 } == ["Auto", "HK", "JP", "SG", "TW"] && quick[1].0 == "香港 02")
-    precondition(menuNodeName("🇭🇰 香港 01") == "HK 香港 01")
+    let quick = quickNodes(["Auto", "hk-01", "香港 02", "JP-Tokyo", "🇸🇬 Singapore", "🏳️‍🌈 台湾 01"], selected: "香港 02")
+    precondition(quick == ["Auto", "香港 02", "JP-Tokyo", "🇸🇬 Singapore", "🏳️‍🌈 台湾 01"])
+    precondition(quickNodes(["🏳️‍🌈 台湾 01", "🇹🇼 台湾 02"], selected: "🇹🇼 台湾 02") == ["🇹🇼 台湾 02"])
     var flows = Flows()
     for (index, data) in [fixtures, second].enumerated() {
       flows.ingest(
@@ -471,6 +566,10 @@ private final class ControllerFixture: URLProtocol {
     precondition(Set(peers.items.keys) == ["otherMac", "phone1", "phone2"])
     precondition(peers.items["phone1"]?.dnsLabel == "iphone-16-1" && peers.items["phone2"]?.lastSeenDate != nil)
     let ws = try decode(TrafficMessage.self, #"{"up":56000,"down":580000}"#)
+    precondition(speed(0, compact: true) == "0K" && speed(0) == "0 B/s")
+    for value in [0.25, 288, 802, 999.9] { precondition(speed(value, compact: true) == "<1K") }
+    precondition(speed(1000, compact: true) == "1K")
+    precondition(speed(0.25) == "<1 B/s" && speed(802) == "802 B/s")
     precondition(speed(99_949_000, compact: true) == "99.9M" && speed(99_950_000, compact: true) == "100M")
     precondition(speed(999_499, compact: true) == "999K" && speed(999_500, compact: true) == "1.0M")
     precondition(speed(ws.up, compact: true) == "56K" && speed(ws.down, compact: true) == "580K")

@@ -178,13 +178,57 @@ private class FlatButton: NSButton {
 }
 private final class SegmentTrack: Surface {
   private let buttons = line([], gap: 1)
+  private let thumb = NSView()
+  private weak var selectedButton: FlatButton?
+  private var shouldSlide = false
   private var previous: [String] = []
   init(equal: Bool = false) {
     super.init(Ink.tint.withAlphaComponent(0.72), 10)
+    wantsLayer = true
+    thumb.wantsLayer = true
+    thumb.layer?.cornerRadius = 8
+    thumb.setAccessibilityElement(false)
+    addSubview(thumb)
     if equal { buttons.distribution = .fillEqually }
     pin(buttons, to: self, x: 2, y: 1)
   }
   required init?(coder: NSCoder) { fatalError() }
+  override func layout() {
+    super.layout()
+    buttons.layoutSubtreeIfNeeded()
+    guard let selectedButton, !selectedButton.bounds.isEmpty else { thumb.isHidden = true; return }
+    let frame = selectedButton.convert(selectedButton.bounds, to: self).insetBy(dx: 1, dy: 1)
+    let animate = shouldSlide && !thumb.isHidden && !thumb.frame.isEmpty && window != nil
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    shouldSlide = false
+    thumb.isHidden = false
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      thumb.layer?.backgroundColor = Ink.accent.withAlphaComponent(0.34).cgColor
+    }
+    guard thumb.frame != frame, let layer = thumb.layer else { return }
+    let from = layer.presentation()?.frame ?? thumb.frame
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    thumb.frame = frame
+    if animate {
+      let position = CABasicAnimation(keyPath: "position.x")
+      position.fromValue = layer.position.x + from.midX - frame.midX
+      position.toValue = layer.position.x
+      let width = CABasicAnimation(keyPath: "bounds.size.width")
+      width.fromValue = from.width
+      width.toValue = frame.width
+      let change = CAAnimationGroup()
+      change.animations = [position, width]
+      change.duration = 0.22
+      change.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      layer.add(change, forKey: "selection")
+    } else { layer.removeAnimation(forKey: "selection") }
+    CATransaction.commit()
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsLayout = true
+  }
   func update(
     _ items: [(String, String)], selected: String?, enabled: Bool = true,
     unavailable: Set<String> = [], showTags: Bool = false, pick: @escaping (String) -> Void
@@ -195,9 +239,14 @@ private final class SegmentTrack: Surface {
       clear(buttons)
       for (_, text) in items {
         let b = FlatButton(text)
+        if showTags {
+          b.lineBreakMode = .byTruncatingTail
+          b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
         buttons.addArrangedSubview(b)
       }
     }
+    var next: FlatButton?
     for (view, item) in zip(buttons.arrangedSubviews, items) {
       let b = view as! FlatButton
       if b.title != item.1 {
@@ -205,12 +254,17 @@ private final class SegmentTrack: Surface {
         b.setAccessibilityLabel(item.1)
       }
       b.run = { pick(item.0) }
-      b.chosen = item.0 == selected
-      b.setAccessibilityValue(b.chosen ? localized("Selected") : nil)
+      if item.0 == selected { next = b }
+      b.setAccessibilityValue(item.0 == selected ? localized("Selected") : nil)
       b.isEnabled = enabled && !unavailable.contains(item.0)
       b.toolTip =
         unavailable.contains(item.0)
         ? localized("This mode is unavailable in the active profile") : (showTags ? item.0 : nil)
+    }
+    if selectedButton !== next {
+      shouldSlide = selectedButton != nil
+      selectedButton = next
+      needsLayout = true
     }
   }
 }
@@ -237,9 +291,9 @@ private final class Sparkline: NSView {
 }
 
 @MainActor private final class DataRow {
-  let button = FlatButton(), glyph = NSImageView(), name = label("", weight: .medium),
+  let button = FlatButton(), glyph = NSImageView(), name = label(""),
     hint = label("", size: 10.5)
-  let value = label("", size: 12), metric = label("", size: 11, numeric: true)
+  let value = label(""), metric = label("", size: 11, numeric: true)
   init(compact: Bool = false) {
     hint.textColor = Ink.muted
     metric.textColor = Ink.muted
@@ -262,8 +316,7 @@ private final class Sparkline: NSView {
     _ title: String, hint: String = "", value: String = "", metric: String = "", symbol: String,
     help: String? = nil, action: @escaping () -> Void
   ) {
-    for (f, text) in [(name, title), (self.hint, hint), (self.value, value), (self.metric, metric)]
-    {
+    for (f, text) in [(name, title), (self.hint, hint), (self.value, value), (self.metric, metric)] {
       if f.stringValue != text { f.stringValue = text }
       f.isHidden = text.isEmpty
     }
@@ -274,6 +327,52 @@ private final class Sparkline: NSView {
     button.toolTip = help ?? description
     button.run = action
   }
+}
+
+@MainActor private final class PeerCard {
+  let content = column(4)
+  lazy var view = boxed(content)
+  let title = FlatButton("", symbol: "circle"), probe = FlatButton(localized("Test"), symbol: "wave.3.right")
+  let status = label("", size: 10), host = label("", size: 13, weight: .semibold)
+  let lastSeen = label("", size: 10), routes = label("", size: 11), caption = label("", size: 12, weight: .semibold)
+  let ip = label("", size: 11, numeric: true), dns = label("", size: 11, numeric: true)
+  init(local: Bool, copy: @escaping (String) -> Void) {
+    caption.textColor = Ink.muted
+    if local {
+      let name = label(localized("This Mac"), size: 12, weight: .semibold)
+      name.textColor = Ink.muted
+      fill(line([name, space(), status]), in: content)
+      fill(host, in: content)
+    } else {
+      title.imagePosition = .imageLeading
+      fill(line([title, space(), status, probe]), in: content)
+    }
+    for field in local ? [ip] : [ip, dns] {
+      let button = FlatButton("", symbol: "doc.on.doc", help: localized("Copy")) { copy(field.stringValue) }
+      fill(line([field, space(), button]), in: content)
+    }
+    if !local { for field in [lastSeen, routes, caption] { fill(field, in: content) } }
+  }
+  func address(_ field: NSTextField, _ text: String?) {
+    let row = field.superview as? NSStackView
+    row?.isHidden = text?.isEmpty != false
+    guard let text, !text.isEmpty, field.stringValue != text else { return }
+    field.stringValue = text
+    let button = row?.arrangedSubviews.last
+    button?.toolTip = localized("Copy") + " " + text
+    button?.setAccessibilityLabel(button?.toolTip)
+  }
+}
+
+private final class NodeRow: NSTableRowView {
+  let row: DataRow, compact: Bool
+  init(compact: Bool) {
+    self.compact = compact
+    row = DataRow(compact: compact)
+    super.init(frame: .zero)
+    pin(boxed(row.button, inset: 3), to: self, y: 1.5)
+  }
+  required init?(coder: NSCoder) { fatalError() }
 }
 
 extension Connection {
@@ -296,7 +395,7 @@ extension Connection {
 private final class ConnectionRow: NSTableRowView {
   let button = FlatButton()
   private let icon = NSImageView(), client = label("", size: 12, weight: .semibold)
-  private let subtitle = label("", size: 10.5), exit = NodeLabel(labelWithString: "")
+  private let subtitle = label("", size: 10.5), exit = label("", size: 11, weight: .medium)
   private let rate = label("", size: 10, numeric: true)
   private static let icons: NSCache<NSString, NSImage> = {
     let cache = NSCache<NSString, NSImage>()
@@ -308,20 +407,34 @@ private final class ConnectionRow: NSTableRowView {
     button.frame = bounds
     button.autoresizingMask = [.width, .height]
     addSubview(button)
-    let identity = column(0), outgoing = column(1)
-    outgoing.alignment = .trailing
-    for field in [client, subtitle] { identity.addArrangedSubview(field) }
-    for field in [exit, rate] { outgoing.addArrangedSubview(field) }
-    exit.font = .systemFont(ofSize: 11, weight: .medium)
-    exit.lineBreakMode = .byTruncatingTail
+    for v in [icon, client, subtitle, exit, rate] { button.addSubview(v) }
     subtitle.textColor = Ink.muted
     rate.textColor = Ink.muted
     icon.imageScaling = .scaleProportionallyUpOrDown
-    pin(line([icon, identity, space(), outgoing], gap: 6), to: button, x: 4)
-    NSLayoutConstraint.activate([
-      icon.widthAnchor.constraint(equalToConstant: 21), icon.heightAnchor.constraint(equalToConstant: 21),
-      outgoing.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor, multiplier: 0.34)
-    ])
+  }
+  override func layout() {
+    super.layout()
+    let bounds = button.bounds.insetBy(dx: 4, dy: 0)
+    icon.frame = NSRect(x: bounds.minX, y: round(bounds.midY - 10.5), width: 21, height: 21)
+    func naturalSize(_ field: NSTextField) -> NSSize {
+      let alignmentRect = NSRect(origin: .zero, size: field.intrinsicContentSize)
+      return field.frame(forAlignmentRect: alignmentRect).size
+    }
+    let rightWidth = min(floor(button.bounds.width * 0.34),
+      max(naturalSize(exit).width, rate.isHidden ? 0 : naturalSize(rate).width))
+    func place(_ title: NSTextField, _ sub: NSTextField, x: CGFloat, width: CGFloat, trailing: Bool) {
+      let top = naturalSize(title), bottom = sub.isHidden ? .zero : naturalSize(sub)
+      let y = floor(bounds.midY - (top.height + bottom.height) / 2)
+      func frame(_ size: NSSize, at y: CGFloat) -> NSRect {
+        let w = trailing ? min(width, size.width) : width
+        return NSRect(x: trailing ? x + width - w : x, y: y, width: w, height: size.height)
+      }
+      title.frame = frame(top, at: button.isFlipped ? y : y + bottom.height)
+      if !sub.isHidden { sub.frame = frame(bottom, at: button.isFlipped ? y + top.height : y) }
+    }
+    let left = icon.frame.maxX + 6, right = bounds.maxX - rightWidth
+    place(client, subtitle, x: left, width: max(0, right - 6 - left), trailing: false)
+    place(exit, rate, x: right, width: rightWidth, trailing: true)
   }
   required init?(coder: NSCoder) { fatalError() }
   func show(_ title: String, subtitle: String, outbound: String, speed: String = "",
@@ -329,7 +442,7 @@ private final class ConnectionRow: NSTableRowView {
     action: @escaping () -> Void) {
     if client.stringValue != title { client.stringValue = title }
     if self.subtitle.stringValue != subtitle { self.subtitle.stringValue = subtitle }
-    exit.show(outbound, node: !warn)
+    if exit.stringValue != outbound { exit.stringValue = outbound }
     self.subtitle.isHidden = subtitle.isEmpty
     rate.isHidden = speed.isEmpty
     exit.textColor = warn ? Ink.warning : .secondaryLabelColor
@@ -349,6 +462,7 @@ private final class ConnectionRow: NSTableRowView {
     button.setAccessibilityLabel([title, subtitle, outbound, speed].filter { !$0.isEmpty }.joined(separator: " · "))
     button.toolTip = help
     button.run = action
+    needsLayout = true
   }
 }
 
@@ -398,55 +512,12 @@ private final class TileBadge: NSTextField {
   }
 }
 
-// Keep the region pill inside the text field, including its width when the node name is truncated.
-private final class NodeLabel: NSTextField {
-  private var lastNode: String?
-  private var badge: NSAttributedString?
-  func show(_ text: String, node: Bool = false) {
-    if node ? lastNode == text : lastNode == nil && stringValue == text { return }
-    lastNode = node ? text : nil
-    let clean = node && text.first.flatMap(flagCode) != nil
-      ? String(text.dropFirst()).trimmingCharacters(in: .whitespaces) : text
-    stringValue = clean.isEmpty ? text : clean
-    badge = nil
-    if node, let code = regionCode(text), code != stringValue.uppercased() {
-      let tint: NSColor
-      switch code {
-      case "HK", "JP": tint = .systemRed
-      case "SG": tint = Ink.green
-      case "TW": tint = .systemBlue
-      default: tint = Ink.tileText
-      }
-      badge = NSAttributedString(string: code, attributes: [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold), .foregroundColor: tint])
-    }
-    invalidateIntrinsicContentSize()
-    needsDisplay = true
-  }
-  override var intrinsicContentSize: NSSize {
-    var size = super.intrinsicContentSize
-    if let badge { size.width += ceil(badge.size().width) + 9 }
-    return size
-  }
-  override func draw(_ dirtyRect: NSRect) {
-    guard let badge else { super.draw(dirtyRect); return }
-    let size = badge.size()
-    let pill = NSRect(x: 0, y: floor(bounds.midY - size.height / 2), width: ceil(size.width) + 6, height: size.height)
-    let tint = badge.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
-    tint?.withAlphaComponent(0.14).setFill()
-    NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
-    badge.draw(at: NSPoint(x: 3, y: pill.minY))
-    let left = pill.maxX + 3
-    cell?.draw(withFrame: NSRect(x: left, y: 0, width: max(0, bounds.width - left), height: bounds.height), in: self)
-  }
-}
-
 private final class RouteTile: NSView {
   enum Style { case wide, primary, outbound, peer, compact }
   private(set) var style: Style?
   let button = FlatButton()
   private lazy var copy = FlatButton("", symbol: "doc.on.doc", help: localized("Copy"))
-  let caption = label("", size: 10, weight: .semibold), name = NodeLabel(labelWithString: "")
+  let caption = label("", size: 10, weight: .semibold), name = label("")
   let detail = label("", size: 10, numeric: true), metric = label("", size: 20, weight: .bold, numeric: true)
   let note = label("", size: 10, numeric: true), address = label("", size: 10, numeric: true)
   let bar = LatencyBar(), chevron = symbol("chevron.right", 8), route = TileBadge()
@@ -567,6 +638,8 @@ private let cardInset: CGFloat = 7
   }
   private let monitor: Monitor
   private let width: CGFloat = 404
+  private var heightLimit: CGFloat = .greatestFiniteMagnitude
+  private var overviewRowLimit: Int { hero.style == .wide ? 6 : 5 }
   private var trail: [Page] = [.home]
   private var currentPage: Page { trail.last! }
   private let tabs = SegmentTrack(equal: true), quick = SegmentTrack(equal: true)
@@ -577,6 +650,10 @@ private let cardInset: CGFloat = 7
   private let peerOptions = column(6)
   private let stateLabel = label("", size: 10, weight: .medium)
   private let strip = Surface(Ink.tile, 11), choiceList = column(3)
+  private lazy var localCard = makePeerCard(local: true)
+  private let peerHint = label(""), onlineList = column(3), offlineList = column(3)
+  private let offlineToggle = FlatButton("", symbol: "chevron.right")
+  private var remoteCards: [PeerCard] = []
   private let search = NSSearchField(), pause = FlatButton("", symbol: "pause", help: localized("Pause list"))
   private let appFilter = FlatButton("", symbol: "line.3.horizontal.decrease.circle", help: localized("Filter by app"))
   private var showOffline = false
@@ -584,6 +661,8 @@ private let cardInset: CGFloat = 7
   private var footer: NSView!, top: NSView!
   private let defaults = UserDefaults.standard
   private let secondaryHeader = line(), secondaryTitle = label("", size: 14, weight: .semibold)
+  private let versionLabel = label("", size: 11)
+  private let saveButton = NSButton()
   private let secondaryTest = FlatButton(
     localized("Test"), symbol: "bolt", help: localized("Test nodes in this group"))
   private let backButton = FlatButton("", symbol: "chevron.left", help: localized("Back"))
@@ -594,9 +673,15 @@ private let cardInset: CGFloat = 7
   private let spark = Sparkline(), test = FlatButton(localized("Test"), symbol: "bolt")
   private let scroll = PanelScrollView(), document = Surface(.clear)
   private let body = column(8)
-  private let listHeader = line(gap: 3), listTools = line(), listContents = column(4)
-  private let detailHost = NSTableRowView(), detailFields = column(4)
-  private lazy var detailView = boxed(detailFields)
+  private let listHeader = line(gap: 3), listTools = line(), listContents = column(4), listRows = column(4)
+  private weak var outgoing: CALayer?
+  private let detailFields = column(4)
+  private var detailHeight: CGFloat = 0
+  private lazy var detailHost: NSTableRowView = {
+    let row = NSTableRowView()
+    pin(boxed(detailFields), to: row)
+    return row
+  }()
   private lazy var listTitle = heading("")
   private lazy var allConnections = FlatButton(localized("All connections"), symbol: "chevron.right") { [weak self] in self?.navigate(.connections) }
   private lazy var listCard: NSView = {
@@ -604,12 +689,16 @@ private let cardInset: CGFloat = 7
     for view in [space(), appFilter] { listTools.addArrangedSubview(view) }
     allConnections.imagePosition = .imageTrailing
     recentHint.textColor = Ink.muted
-    for view in [listHeader, listTools, recentHint, allConnections] { fill(view, in: listContents) }
+    listRows.wantsLayer = true
+    fill(recentHint, in: listRows)
+    for view in [listHeader, listTools, listRows, allConnections] { fill(view, in: listContents) }
     return boxed(listContents)
   }()
-  private lazy var recentList: NSTableView = {
+  private let nodeColumn = NSUserInterfaceItemIdentifier("nodes")
+  private func listTable(_ id: NSUserInterfaceItemIdentifier) -> NSTableView {
     let table = NSTableView()
-    let column = NSTableColumn(identifier: .init("connection"))
+    let column = NSTableColumn(identifier: id)
+    table.identifier = column.identifier
     column.resizingMask = .autoresizingMask
     table.addTableColumn(column)
     table.headerView = nil
@@ -621,8 +710,21 @@ private let cardInset: CGFloat = 7
     table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
     table.delegate = self
     table.dataSource = self
-    listContents.insertArrangedSubview(table, at: 2)
-    table.widthAnchor.constraint(equalTo: listContents.widthAnchor).isActive = true
+    return table
+  }
+  private lazy var nodeList = listTable(nodeColumn)
+  private lazy var nodeHeight: NSLayoutConstraint = {
+    let constraint = nodeList.heightAnchor.constraint(equalToConstant: 0)
+    constraint.isActive = true
+    return constraint
+  }()
+  private let nodeHint = label("")
+  private var nodeTags: [String] = [], recycledNodes: [NodeRow] = []
+  private lazy var recentList: NSTableView = {
+    let table = listTable(.init("connections"))
+    table.focusRingType = .none
+    listRows.insertArrangedSubview(table, at: 0)
+    table.widthAnchor.constraint(equalTo: listRows.widthAnchor).isActive = true
     return table
   }()
   private lazy var listHeight: NSLayoutConstraint = {
@@ -634,7 +736,6 @@ private let cardInset: CGFloat = 7
   private var listed: [Entry] = [], detailRow: Int?
   private let recentHint = label("", size: 11), status = label("", size: 11),
     modesFallback = label("—", size: 12)
-  private var scrollHeight: NSLayoutConstraint!
   private var filter = "all"
   private var feedback: String?, feedbackWork: DispatchWorkItem?
   private var portField: NSTextField?, secretField: NSSecureTextField?, proxyField: NSTextField?
@@ -670,7 +771,19 @@ private let cardInset: CGFloat = 7
     top = line([mark, brand, space(), modesFallback, modes])
     fill(top, in: outer)
     fill(tabs, in: outer)
-    for item in [backButton, secondaryTitle, space(), secondaryTest] {
+    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+      let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+      versionLabel.stringValue = localized("Hopiris %@ · Build %@", version, build)
+      versionLabel.textColor = .secondaryLabelColor
+    }
+    saveButton.title = localized("Save")
+    saveButton.bezelStyle = .rounded
+    saveButton.bezelColor = Ink.accent
+    saveButton.keyEquivalent = "s"
+    saveButton.keyEquivalentModifierMask = .command
+    saveButton.target = self
+    saveButton.action = #selector(saveSettings)
+    for item in [backButton, secondaryTitle, space(), versionLabel, saveButton, secondaryTest] {
       secondaryHeader.addArrangedSubview(item)
     }
     backButton.run = { [weak self] in _ = self?.goBack() }
@@ -691,9 +804,12 @@ private let cardInset: CGFloat = 7
     pause.run = { [weak self] in
       guard let self else { return }
       self.frozen = self.frozen == nil ? self.entries() : nil
-      self.displayedFilter = ""
-      self.refresh()
+      self.updateList(resetScroll: false)
     }
+    filters.toolTip = localized("Retains up to 100 recent sing-box warnings and errors.")
+    appFilter.imagePosition = .imageLeading
+    appFilter.lineBreakMode = .byTruncatingTail
+    appFilter.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     appFilter.run = { [weak self] in self?.chooseApp() }
     search.delegate = self
     search.sendsSearchStringImmediately = true
@@ -710,8 +826,12 @@ private let cardInset: CGFloat = 7
       body.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -1),
       body.topAnchor.constraint(equalTo: document.topAnchor),
     ])
-    scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 230)
-    scrollHeight.isActive = true
+    scroll.wantsLayer = true
+    scroll.layer?.masksToBounds = true
+    scroll.contentView.wantsLayer = true
+    scroll.setContentHuggingPriority(.init(1), for: .vertical)
+    scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+    document.setFrameSize(.init(width: width - 28, height: 1))
     fill(scroll, in: outer)
     fill(rule(), in: outer)
     let copy = FlatButton(localized("Copy proxy env"), symbol: "terminal") { [weak self] in
@@ -764,38 +884,92 @@ private let cardInset: CGFloat = 7
   }
   private func navigate(_ page: Page, tab: Bool = false) {
     guard page != currentPage else { return }
+    func column(_ page: Page) -> Int {
+      switch page {
+      case .home: return 0
+      case .connections: return 1
+      case .groups, .group, .nodeInfo: return 2
+      case .peers: return 3
+      case .settings: return 4
+      }
+    }
+    let forward = tab ? column(page) > column(currentPage) : page != .home
     if tab || page == .home { trail = [.home] }
     if page != .home { trail.append(page) }
-    switchPage(forward: page != .home)
+    switchPage(offset: forward ? 64 : -64)
   }
   @discardableResult func goBack() -> Bool {
     guard trail.count > 1 else { return false }
     trail.removeLast()
-    switchPage(forward: false)
+    switchPage(offset: -64)
     return true
   }
   func resetNavigation() {
+    frozen = nil
     expanded = nil
     clearConnections()
     displayedFilter = ""
-    guard currentPage != .home else { return }
-    trail = [.home]
-    buildPage()
-  }
-  private func switchPage(forward: Bool) {
-    if view.window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      scroll.wantsLayer = true
-      let move = CATransition()
-      move.type = .push
-      move.subtype = forward ? .fromRight : .fromLeft
-      move.duration = 0.16
-      move.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      scroll.layer?.add(move, forKey: "navigation")
+    if currentPage != .home {
+      trail = [.home]
+      buildPage()
     }
-    buildPage()
-    refresh()
-    scrollToTop()
-    view.window?.makeFirstResponder(nil)
+    recycledRows.removeAll()
+    recycledNodes.removeAll()
+    trimPeerCards(to: 0)
+  }
+  private func transition(in target: NSView, offset: CGFloat, update: () -> Void) {
+    outgoing?.removeFromSuperlayer()
+    guard view.window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      let layer = target.layer else { update(); return }
+
+    let visible = target.visibleRect.intersection(target.bounds)
+    var old: CALayer?
+    if offset != 0, !visible.isEmpty, visible.width > 0, visible.height > 0,
+      let bitmap = target.bitmapImageRepForCachingDisplay(in: visible) {
+      target.cacheDisplay(in: visible, to: bitmap)
+      let snapshot = CALayer()
+      snapshot.frame = target.convert(visible, to: scroll)
+      snapshot.contents = bitmap.cgImage
+      old = snapshot
+    }
+    update()
+
+    func slide(_ layer: CALayer, from x: CGFloat, to endX: CGFloat, opacity: (Float, Float)) {
+      let move = CABasicAnimation(keyPath: "transform.translation.x")
+      move.fromValue = x
+      move.toValue = endX
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = opacity.0
+      fade.toValue = opacity.1
+      let group = CAAnimationGroup()
+      group.animations = [move, fade]
+      group.duration = 0.22
+      group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      layer.add(group, forKey: "listChange")
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if let old {
+      scroll.layer?.addSublayer(old)
+      outgoing = old
+      old.opacity = 0
+      CATransaction.setCompletionBlock { [weak old] in old?.removeFromSuperlayer() }
+      slide(old, from: 0, to: -offset, opacity: (1, 0))
+    }
+    slide(layer, from: offset, to: 0, opacity: (0.38, 1))
+    CATransaction.commit()
+  }
+  private func switchPage(offset: CGFloat) {
+    transition(in: scroll.contentView, offset: offset) {
+      buildPage()
+      refresh()
+      scrollToTop()
+      view.window?.makeFirstResponder(nil)
+    }
+  }
+  func prepareToShow(availableHeight: CGFloat) {
+    heightLimit = availableHeight
+    sizeDocument()
   }
   private func scrollToTop() {
     scroll.contentView.scroll(to: .zero)
@@ -815,18 +989,36 @@ private let cardInset: CGFloat = 7
     if case .nodeInfo = currentPage { details = true } else { details = false }
     let isGroup: Bool
     if case .group = currentPage { isGroup = true } else { isGroup = false }
+    if !isGroup && currentPage != .groups && !nodeTags.isEmpty {
+      nodeTags.removeAll()
+      nodeList.reloadData()
+    }
     top.isHidden = settings || details
     tabs.isHidden = settings || details
     secondaryHeader.isHidden = !(settings || details || isGroup)
+    versionLabel.isHidden = !settings || versionLabel.stringValue.isEmpty
+    saveButton.isHidden = !settings
     secondaryTest.isHidden = !isGroup
     footer.isHidden = settings
     switch currentPage {
     case .home, .connections: buildConnections()
-    case .group(let name):
-      secondaryTitle.stringValue = name
-      addSearch("Search nodes")
+    case .group, .groups:
+      if case .group(let name) = currentPage {
+        secondaryTitle.stringValue = name
+        addSearch("Search nodes")
+      }
+      fill(nodeList, in: body)
+      fill(nodeHint, in: body)
+    case .peers:
+      if choiceList.arrangedSubviews.isEmpty {
+        offlineToggle.imagePosition = .imageLeading
+        offlineToggle.run = { [weak self] in
+          self?.showOffline.toggle()
+          self?.updateList(resetScroll: false)
+        }
+        for v in [localCard.view, peerHint, onlineList, offlineToggle, offlineList] { fill(v, in: choiceList) }
+      }
       fill(choiceList, in: body)
-    case .groups, .peers: fill(choiceList, in: body)
     case .nodeInfo(let group, let tag):
       secondaryTitle.stringValue = tag
       fill(boxed(fieldsView([(localized("Outbound path"), group + " → " + tag),
@@ -868,35 +1060,50 @@ private let cardInset: CGFloat = 7
     updateSearch()
   }
   private func updateSearch() {
-    query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    displayedFilter = ""
+    let text = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard query != text else { return }
+    query = text
     expanded = nil
-    refresh()
-    scrollToTop()
+    updateList()
   }
   private func fieldsView(_ fields: [(String, String)], reusing existing: NSStackView? = nil,
     contentWidth: CGFloat? = nil) -> NSStackView {
     let stack = existing ?? column(4)
     let visible = fields.filter { !$0.1.isEmpty }
+    var keyWidth: CGFloat = 0
     for (index, field) in visible.enumerated() {
       if index == stack.arrangedSubviews.count {
         let value = label("", size: 11)
+        value.setContentHuggingPriority(.init(1), for: .horizontal)
         value.isSelectable = true
         value.maximumNumberOfLines = 0
         value.lineBreakMode = .byCharWrapping
-        fill(line([heading(""), value, space()]), in: stack)
+        let key = heading("")
+        key.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = line([key, value])
+        row.distribution = .fill
+        row.alignment = .top
+        let first = stack.arrangedSubviews.first as? NSStackView
+        fill(row, in: stack)
+        if let first {
+          key.widthAnchor.constraint(equalTo: first.arrangedSubviews[0].widthAnchor).isActive = true
+        }
       }
       let row = stack.arrangedSubviews[index] as! NSStackView
       let key = row.arrangedSubviews[0] as! NSTextField
       let value = row.arrangedSubviews[1] as! NSTextField
       key.stringValue = field.0
       value.stringValue = field.1
-      if let contentWidth {
-        value.preferredMaxLayoutWidth = max(1, contentWidth - key.fittingSize.width - 2 * row.spacing)
-      }
+      keyWidth = max(keyWidth, ceil(key.intrinsicContentSize.width))
       row.isHidden = false
     }
     for row in stack.arrangedSubviews.dropFirst(visible.count) { row.isHidden = true }
+    if let contentWidth {
+      for case let row as NSStackView in stack.arrangedSubviews.prefix(visible.count) {
+        let value = row.arrangedSubviews[1] as! NSTextField
+        value.preferredMaxLayoutWidth = max(1, contentWidth - keyWidth - row.spacing)
+      }
+    }
     return stack
   }
   private func buildConnections() {
@@ -977,9 +1184,10 @@ private let cardInset: CGFloat = 7
         ? monitor.actionStatus : (monitor.total == nil ? monitor.apiStatus : ""))
     status.stringValue = message
     status.toolTip = message
-    let visibilityChanged = status.isHidden != message.isEmpty
+    let statusVisibilityChanged = status.isHidden != message.isEmpty
     status.isHidden = message.isEmpty
-    if visibilityChanged || previousCount != listed.count || [.all, .routes, .peers].contains(change) { resize() }
+    if change == .all || statusVisibilityChanged || previousCount != listed.count || routes && currentPage != .connections
+      || peers && (currentPage == .peers || currentPage == .home) { sizeDocument() }
   }
   private func updateModes() {
     let config = monitor.config
@@ -1004,19 +1212,16 @@ private let cardInset: CGFloat = 7
       secondaryTest.isEnabled = !monitor.busy && !monitor.testing && !monitor.testableNodes(in: tag).isEmpty
     }
   }
-  private func resize() {
-    let w = width - 28
-    let cap = min(442, max(160, (view.window?.screen?.visibleFrame.height ?? 820) - 230))
-    document.setFrameSize(.init(width: w, height: max(1, document.frame.height)))
-    let h = ceil(body.fittingSize.height) + 2
-    scrollHeight.constant = min(h, cap)
-    document.setFrameSize(.init(width: w, height: h))
-    let clip = scroll.contentView
-    clip.scroll(to: clip.constrainBoundsRect(clip.bounds).origin)
-    scroll.reflectScrolledClipView(clip)
-    let natural = ceil(outer.fittingSize.height) + 24
-    let size = NSSize(width: width, height: natural)
-    if preferredContentSize != size { preferredContentSize = size }
+  private func sizeDocument() {
+    let size = NSSize(width: width - 28, height: ceil(body.fittingSize.height) + 2)
+    if document.frame.size != size { document.setFrameSize(size) }
+    guard currentPage == .home else { return }
+    view.layoutSubtreeIfNeeded()
+    // Leave room for the bounded live list so arriving connections don't move the footer.
+    let spare = max(0, CGFloat(overviewRowLimit) * recentList.rowHeight - listRows.fittingSize.height)
+    let chrome = view.bounds.height - scroll.contentSize.height
+    let fitted = NSSize(width: width, height: min(heightLimit, ceil(chrome + size.height + spare)))
+    if fitted != preferredContentSize { preferredContentSize = fitted }
   }
   private func groupRow(_ row: DataRow, _ tag: String) {
     let path = selectedPath(from: tag, in: monitor.proxies)
@@ -1080,7 +1285,7 @@ private let cardInset: CGFloat = 7
     hero.bar.delay = direct ? nil : latency
     let pathText = path.joined(separator: " → ")
     hero.caption.stringValue = caption
-    hero.name.show(direct ? localized("Direct") : leaf ?? localized("Controller unavailable"), node: !direct && leaf != nil)
+    hero.name.stringValue = direct ? localized("Direct") : leaf ?? localized("Controller unavailable")
     hero.button.isEnabled = !direct
     hero.chevron.isHidden = direct
     hero.bar.isHidden = direct || latency == nil
@@ -1108,7 +1313,7 @@ private let cardInset: CGFloat = 7
       let node = monitor.proxies[leaf]
       let name = leaf.hasPrefix("IPv6 · ") ? String(leaf.dropFirst("IPv6 · ".count)) : leaf
       secondary.caption.stringValue = group
-      secondary.name.show(name, node: true)
+      secondary.name.stringValue = name
       secondary.route.stringValue = node?.latency ?? ""
       let automatic = path.contains { monitor.proxies[$0]?.type.lowercased() == "urltest" }
       let method = automatic ? localized("Automatic") : monitor.proxies[group]?.type.lowercased() == "selector" ? localized("Manual") : monitor.proxies[group]?.type
@@ -1121,7 +1326,7 @@ private let cardInset: CGFloat = 7
     let options = primary.flatMap { monitor.proxies[$0] }
     quick.isHidden = direct || options?.type.lowercased() != "selector"
     let items = quickNodes(options?.all ?? [], selected: options?.now)
-    quick.update(items, selected: options?.now, enabled: !monitor.busy, showTags: true) { [weak self] node in
+    quick.update(items.map { ($0, $0) }, selected: options?.now, enabled: !monitor.busy, showTags: true) { [weak self] node in
       if let primary { self?.monitor.selectNode(group: primary, node: node) }
     }
   }
@@ -1138,7 +1343,7 @@ private let cardInset: CGFloat = 7
     let color: NSColor? = result?.isDERP == true ? Ink.warning : route == localized("Direct") ? Ink.green : nil
     tail.tone = tall || result?.isDERP == true ? color : nil
     tail.route.tint = tail.tone
-    tail.name.show(tall ? peerName : [peerName, result?.latency].compactMap { $0 }.joined(separator: "  ·  "))
+    tail.name.stringValue = tall ? peerName : [peerName, result?.latency].compactMap { $0 }.joined(separator: "  ·  ")
     tail.name.textColor = tail.dim ? Ink.tileText : .labelColor
     tail.metric.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
     tail.metric.stringValue = result?.latency ?? ""
@@ -1202,11 +1407,28 @@ private let cardInset: CGFloat = 7
     menu.popUp(positioning: nil, at: NSPoint(x: 0, y: appFilter.bounds.minY), in: appFilter)
   }
   @objc private func setApp(_ sender: NSMenuItem) {
-    appName = sender.representedObject as? String
-    displayedFilter = ""
+    let name = sender.representedObject as? String
+    guard appName != name else { return }
+    appName = name
     expanded = nil
-    refresh()
-    scrollToTop()
+    updateList()
+  }
+  private func updateList(resetScroll: Bool = true, offset: CGFloat = 0) {
+    let target = currentPage == .home || currentPage == .connections ? listRows : scroll.contentView
+    transition(in: target, offset: offset) {
+      switch currentPage {
+      case .connections, .home:
+        let height = listHeight.constant
+        displayedFilter = ""
+        refreshRecent()
+        if height != listHeight.constant || listed.isEmpty { sizeDocument() }
+      case .group, .peers:
+        refreshChoices()
+        sizeDocument()
+      default: break
+      }
+      if resetScroll { scrollToTop() }
+    }
   }
   private func clearConnections() {
     guard !listed.isEmpty else { return }
@@ -1215,15 +1437,23 @@ private let cardInset: CGFloat = 7
     listHeight.constant = 0
     recentList.reloadData()
   }
-  func numberOfRows(in tableView: NSTableView) -> Int { listed.count + (detailRow == nil ? 0 : 1) }
+  func numberOfRows(in tableView: NSTableView) -> Int {
+    tableView.identifier == nodeColumn ? nodeTags.count : listed.count + (detailRow == nil ? 0 : 1)
+  }
   func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-    row == detailRow ? ceil(detailView.fittingSize.height) : tableView.rowHeight
+    tableView.identifier != nodeColumn && row == detailRow ? detailHeight : tableView.rowHeight
   }
   func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
-  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-    row == detailRow ? detailView : nil
-  }
+  // AppKit uses this delegate method to select view-based table mode. Our rows own their content.
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? { nil }
   func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+    if tableView.identifier == nodeColumn {
+      let compact = currentPage != .groups
+      let view = recycledNodes.lastIndex(where: { $0.compact == compact }).map { recycledNodes.remove(at: $0) }
+        ?? NodeRow(compact: compact)
+      configureNode(view.row, at: row)
+      return view
+    }
     guard row != detailRow else { return detailHost }
     let view = recycledRows.popLast() ?? ConnectionRow()
     configure(view, at: row)
@@ -1231,14 +1461,14 @@ private let cardInset: CGFloat = 7
   }
   func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow index: Int) {
     if let row = rowView as? ConnectionRow { row.button.run = nil; recycledRows.append(row) }
+    if let row = rowView as? NodeRow { row.row.button.run = nil; recycledNodes.append(row) }
   }
   private func configure(_ row: ConnectionRow, at index: Int) {
     let entry = listed[index - (detailRow.map { $0 < index } == true ? 1 : 0)]
     let select: () -> Void = { [weak self] in
       guard let self else { return }
       self.expanded = self.expanded?.id == entry.id ? nil : entry
-      self.displayedFilter = ""
-      self.refresh()
+      self.updateList(resetScroll: false)
     }
     switch entry {
     case .flow(let flow):
@@ -1251,7 +1481,7 @@ private let cardInset: CGFloat = 7
         help: [c.metadata.processSource, c.target, chain.first].compactMap { $0 }.joined(separator: " · "), action: select)
       row.alphaValue = frozen == nil && !monitor.flows.isActive(flow.id) ? 0.65 : 1
     case .log(let e):
-      row.show(e.destination ?? e.summary, subtitle: localized("Core log"), outbound: e.destination == nil ? e.severity : e.summary,
+      row.show(e.destination ?? e.summary, subtitle: localized("Core log") + " · " + e.severity, outbound: e.destination == nil ? "" : e.summary,
         fallback: "exclamationmark.triangle.fill", warn: true, help: e.text, action: select)
       row.alphaValue = 1
     }
@@ -1260,13 +1490,15 @@ private let cardInset: CGFloat = 7
   private func refreshRecent() {
     let trackingLog = monitor.logState.isEmpty
     let count = frozen?.filter { if case .log = $0 { return true }; return false }.count ?? monitor.events.count
-    let badge = localized("Errors") + " " + (trackingLog || count > 0 ? String(count) : "—")
+    let badge = localized("Alerts") + " " + (trackingLog || count > 0 ? String(count) : "—")
     filters.update([("all", localized("All")), ("proxy", localized("Proxy")), ("errors", badge)], selected: filter) {
       [weak self] f in
-      self?.filter = f
-      self?.expanded = nil
-      self?.refresh()
-      self?.scrollToTop()
+      guard let self, self.filter != f else { return }
+      let order = ["all", "proxy", "errors"]
+      let forward = (order.firstIndex(of: f) ?? 0) > (order.firstIndex(of: self.filter) ?? 0)
+      self.filter = f
+      self.expanded = nil
+      self.updateList(offset: forward ? 38 : -38)
     }
     pause.chosen = frozen != nil
     pause.image = NSImage(systemSymbolName: frozen == nil ? "pause" : "play.fill", accessibilityDescription: nil)
@@ -1279,7 +1511,7 @@ private let cardInset: CGFloat = 7
     let freezeHover = defaults.object(forKey: "hoverFreeze") as? Bool ?? true
     if displayedFilter == filter, hovering, freezeHover { return }
     displayedFilter = filter
-    let cap = currentPage == .home ? (hero.style == .wide ? 6 : 5) : 120
+    let cap = currentPage == .home ? overviewRowLimit : 120
     let onlyActive = frozen == nil && defaults.object(forKey: "keepClosed") as? Bool == false
     let mergeApps = self.mergeApps
     func matches(_ entry: Entry) -> Bool {
@@ -1308,11 +1540,12 @@ private let cardInset: CGFloat = 7
     if detailChanged {
       detailRow = nextDetail
       if let expanded {
-        _ = fieldsView(expanded.fields, reusing: detailFields, contentWidth: recentList.bounds.width - 2 * cardInset)
+        _ = fieldsView(expanded.fields, reusing: detailFields, contentWidth: listRows.bounds.width - 2 * cardInset)
+        detailHeight = ceil(detailFields.fittingSize.height) + 2 * cardInset
       }
     }
     if detailChanged || countChanged {
-      listHeight.constant = CGFloat(listed.count) * recentList.rowHeight + (detailRow == nil ? 0 : ceil(detailView.fittingSize.height))
+      listHeight.constant = CGFloat(listed.count) * recentList.rowHeight + (detailRow == nil ? 0 : detailHeight)
       recentList.reloadData()
     }
     if !listed.isEmpty && !countChanged && !detailChanged {
@@ -1327,113 +1560,119 @@ private let cardInset: CGFloat = 7
       : (monitor.detailsStatus.isEmpty ? localized("No connections") : monitor.detailsStatus)
     recentHint.isHidden = !result.isEmpty
   }
+  private func configureNode(_ r: DataRow, at index: Int) {
+    let tag = nodeTags[index]
+    if currentPage == .groups { groupRow(r, tag); return }
+    guard case .group(let group) = currentPage, let p = monitor.proxies[group] else { return }
+    let writable = p.type.lowercased() == "selector"
+    let child = monitor.proxies[tag]
+    r.show(
+      tag, value: child?.now ?? child?.type ?? "",
+      metric: monitor.proxies[selectedPath(from: tag, in: monitor.proxies).last ?? tag]?.latency ?? "—",
+      symbol: p.now == tag ? "checkmark.circle.fill" : "circle"
+    ) { [weak self] in
+      guard let self else { return }
+      guard writable else { self.navigate(.nodeInfo(group, tag)); return }
+      if self.monitor.proxies[group]?.now == tag {
+        self.goBack()
+        return
+      }
+      self.monitor.selectNode(group: group, node: tag) { [weak self] in
+        guard let self, self.currentPage == .group(group) else { return }
+        self.goBack()
+      }
+    }
+    r.button.isEnabled = !monitor.busy
+  }
+  private func refreshNodes(_ group: String?) {
+    let p = group.flatMap { monitor.proxies[$0] }
+    let options = group == nil ? monitor.outboundGroups : (p?.all ?? [])
+    let matches = query.isEmpty ? options : options.filter { tag in
+      ([tag, regionCode(tag) ?? ""] + selectedPath(from: tag, in: monitor.proxies)).contains { $0.localizedCaseInsensitiveContains(query) }
+    }
+    nodeHint.stringValue = options.isEmpty ? (p?.type ?? localized("Waiting for data")) : localized("No matching nodes")
+    nodeHint.isHidden = !matches.isEmpty
+    nodeList.isHidden = matches.isEmpty
+    let rowHeight: CGFloat = group == nil ? 42 : 34
+    if matches != nodeTags || nodeList.rowHeight != rowHeight {
+      nodeTags = matches
+      nodeList.rowHeight = rowHeight
+      nodeHeight.constant = CGFloat(matches.count) * nodeList.rowHeight
+      nodeList.reloadData()
+    } else {
+      for index in Range(nodeList.rows(in: nodeList.visibleRect)) ?? 0..<0 {
+        if let cell = nodeList.rowView(atRow: index, makeIfNecessary: false) as? NodeRow {
+          configureNode(cell.row, at: index)
+        }
+      }
+    }
+  }
   private func refreshChoices() {
-    clear(choiceList)
     switch currentPage {
-    case .group(let group):
-      guard let p = monitor.proxies[group] else {
-        choiceList.addArrangedSubview(label(localized("Waiting for data")))
-        return
-      }
-      guard let options = p.all, !options.isEmpty else {
-        choiceList.addArrangedSubview(label(p.type))
-        return
-      }
-      let writable = p.type.lowercased() == "selector"
-      let matches = options.filter { tag in
-        query.isEmpty || ([tag, regionCode(tag) ?? ""] + selectedPath(from: tag, in: monitor.proxies)).contains { $0.localizedCaseInsensitiveContains(query) }
-      }
-      if matches.isEmpty { choiceList.addArrangedSubview(label(localized("No matching nodes"))) }
-      for tag in matches {
-        let child = monitor.proxies[tag]
-        let r = DataRow(compact: true)
-        r.show(
-          tag, hint: regionCode(tag) ?? "", value: child?.now ?? child?.type ?? "",
-          metric: monitor.proxies[selectedPath(from: tag, in: monitor.proxies).last ?? tag]?.latency ?? "—",
-          symbol: p.now == tag ? "checkmark.circle.fill" : "circle"
-        ) { [weak self] in
-          guard let self else { return }
-          guard writable else { self.navigate(.nodeInfo(group, tag)); return }
-          if self.monitor.proxies[group]?.now == tag {
-            self.goBack()
-            return
-          }
-          self.monitor.selectNode(group: group, node: tag) { [weak self] in
-            guard let self, self.currentPage == .group(group) else { return }
-            self.goBack()
-          }
-        }
-        r.button.isEnabled = !monitor.busy
-        fill(boxed(r.button, inset: 3), in: choiceList)
-      }
-    case .groups:
-      let groups = monitor.outboundGroups
-      if groups.isEmpty { choiceList.addArrangedSubview(label(localized("Waiting for data"))) }
-      for tag in groups {
-        let r = DataRow()
-        groupRow(r, tag)
-        fill(boxed(r.button, inset: 3), in: choiceList)
-      }
-    case .peers:
-      let localPeer = monitor.peers.local
-      if let state = monitor.peers.backend {
-        let info = column(3)
-        fill(line([heading(localized("This Mac")), space(),
-          label(state == "Running" ? localized("Client running") : state, size: 11)]), in: info)
-        let host = localPeer?.HostName ?? localPeer?.dnsLabel
-        if let host { info.addArrangedSubview(label(host, size: 13, weight: .semibold)) }
-        if let ip = monitor.peers.localIP {
-          fill(line([label(ip, size: 11, numeric: true), space(), copyButton(ip)]), in: info)
-        }
-        fill(boxed(info), in: choiceList)
-      }
-      let sorted = monitor.sortedPeers, selected = monitor.peerID
-      if sorted.isEmpty { choiceList.addArrangedSubview(label(monitor.peerStatus)) }
-      let offline = sorted.filter { monitor.peers.items[$0]?.Online == false }
-      let active = sorted.filter { monitor.peers.items[$0]?.Online != false }
-      let names = Dictionary(grouping: monitor.peers.items.values, by: { $0.HostName?.lowercased() ?? "" })
-      for id in active + offline {
-        guard let peer = monitor.peers.items[id] else { continue }
-        if id == offline.first {
-          let toggle = FlatButton(localized("Offline devices (%ld)", offline.count),
-            symbol: showOffline ? "chevron.down" : "chevron.right") { [weak self] in
-              self?.showOffline.toggle()
-              self?.refresh()
-            }
-          fill(toggle, in: choiceList)
-          if !showOffline { break }
-        }
-        let group = column(4)
-        let sameName = names[peer.HostName?.lowercased() ?? ""]?.count ?? 0
-        let peerTitle = sameName > 1 || peer.HostName == localPeer?.HostName
-          ? peer.dnsLabel ?? peer.HostName : peer.HostName ?? peer.dnsLabel
-        let note = [localized("Show peer in overview"), peer.ID.map { "ID · " + $0 }].compactMap { $0 }.joined(separator: "\n")
-        let title = FlatButton(peerTitle ?? peer.TailscaleIPs?.first ?? localized("Unknown peer"), symbol: selected == id ? "checkmark.circle.fill" : "circle",
-          help: note) { [weak self] in self?.monitor.selectPeer(id) }
-        let probe = FlatButton(localized("Test"), symbol: "wave.3.right") { [weak self] in self?.monitor.probe(id) }
-        probe.isEnabled = peer.Online != false && monitor.probingPeer == nil
-        fill(line([title, space(), label(peer.Online.map { localized($0 ? "Online" : "Offline") } ?? "—", size: 10), probe]), in: group)
-        if let ip = peer.TailscaleIPs?.first { fill(line([label(ip, size: 11, numeric: true), space(), copyButton(ip)]), in: group) }
-        if let dns = peer.DNSName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")), !dns.isEmpty {
-          fill(line([label(dns, size: 11), space(), copyButton(dns)]), in: group)
-        }
-        if peer.Online == false, let seen = peer.lastSeenDate {
-          group.addArrangedSubview(label(localized("Last seen %@", seen.formatted(date: .abbreviated, time: .shortened)), size: 10))
-        }
-        if let routes = peer.PrimaryRoutes, !routes.isEmpty { fill(label(routes.joined(separator: ", "), size: 11), in: group) }
-        let sample = monitor.probes[id]
-        let caption = monitor.probingPeer == id ? localized("Probing…")
-          : sample?.result.map { [$0.displayRoute, $0.latency, $0.time.formatted(date: .omitted, time: .standard)].joined(separator: "  ·  ") }
-            ?? localized(sample == nil ? "Awaiting probe" : "Probe failed")
-        if peer.Online != false { group.addArrangedSubview(heading(caption)) }
-        fill(boxed(group), in: choiceList)
-      }
+    case .group(let group): refreshNodes(group)
+    case .groups: refreshNodes(nil)
+    case .peers: refreshPeerList()
     default: break
     }
   }
-  private func copyButton(_ value: String) -> NSButton {
-    FlatButton("", symbol: "doc.on.doc", help: localized("Copy") + " " + value) { [weak self] in
-      self?.copyValue(value)
+  private func makePeerCard(local: Bool = false) -> PeerCard {
+    PeerCard(local: local) { [weak self] in self?.copyValue($0) }
+  }
+  private func trimPeerCards(to count: Int) {
+    while remoteCards.count > count { remoteCards.removeLast().view.removeFromSuperview() }
+  }
+  private func refreshPeerList() {
+    let peers = monitor.peers, selected = monitor.peerID
+    localCard.view.isHidden = peers.backend == nil
+    localCard.status.stringValue = peers.backend == "Running" ? localized("Client running") : peers.backend ?? ""
+    localCard.host.stringValue = peers.local?.HostName ?? peers.local?.dnsLabel ?? ""
+    localCard.host.isHidden = localCard.host.stringValue.isEmpty
+    localCard.address(localCard.ip, peers.localIP)
+    let sorted = monitor.sortedPeers
+    let online = sorted.filter { peers.items[$0]?.Online != false }, offline = sorted.filter { peers.items[$0]?.Online == false }
+    let names = Dictionary(grouping: peers.items.values, by: { $0.HostName?.lowercased() ?? "" })
+    peerHint.stringValue = monitor.peerStatus
+    peerHint.isHidden = !sorted.isEmpty
+    onlineList.isHidden = online.isEmpty
+    offlineList.isHidden = !showOffline || offline.isEmpty
+    offlineToggle.isHidden = offline.isEmpty
+    offlineToggle.title = localized("Offline devices (%ld)", offline.count)
+    offlineToggle.setAccessibilityLabel(offlineToggle.title)
+    offlineToggle.image = NSImage(systemSymbolName: showOffline ? "chevron.down" : "chevron.right", accessibilityDescription: nil)
+    let visible = showOffline ? online + offline : online
+    trimPeerCards(to: visible.count)
+    for (index, id) in visible.enumerated() {
+      let active = index < online.count
+      guard let peer = peers.items[id] else { continue }
+      if index == remoteCards.count { remoteCards.append(makePeerCard()) }
+      let card = remoteCards[index], stack = active ? onlineList : offlineList
+      if card.view.superview !== stack {
+        card.view.removeFromSuperview()
+        stack.insertArrangedSubview(card.view, at: active ? index : index - online.count)
+        card.view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+      }
+      let sameName = names[peer.HostName?.lowercased() ?? ""]?.count ?? 0
+      let name = sameName > 1 || peer.HostName == peers.local?.HostName
+        ? peer.dnsLabel ?? peer.HostName : peer.HostName ?? peer.dnsLabel
+      card.title.title = name ?? peer.TailscaleIPs?.first ?? localized("Unknown peer")
+      card.title.setAccessibilityLabel(card.title.title)
+      card.title.toolTip = [localized("Show peer in overview"), peer.ID.map { "ID · " + $0 }].compactMap { $0 }.joined(separator: "\n")
+      card.title.image = NSImage(systemSymbolName: selected == id ? "checkmark.circle.fill" : "circle", accessibilityDescription: nil)
+      card.title.run = { [weak self] in self?.monitor.selectPeer(id) }
+      card.probe.run = { [weak self] in self?.monitor.probe(id) }
+      card.probe.isEnabled = active && monitor.probingPeer == nil
+      card.status.stringValue = peer.Online.map { localized($0 ? "Online" : "Offline") } ?? "—"
+      card.address(card.ip, peer.TailscaleIPs?.first)
+      card.address(card.dns, peer.DNSName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")))
+      card.lastSeen.stringValue = active ? "" : peer.lastSeenDate.map { localized("Last seen %@", $0.formatted(date: .abbreviated, time: .shortened)) } ?? ""
+      card.lastSeen.isHidden = card.lastSeen.stringValue.isEmpty
+      card.routes.stringValue = peer.PrimaryRoutes?.joined(separator: ", ") ?? ""
+      card.routes.isHidden = card.routes.stringValue.isEmpty
+      let sample = monitor.probes[id]
+      card.caption.isHidden = !active
+      card.caption.stringValue = monitor.probingPeer == id ? localized("Probing…")
+        : sample?.result.map { [$0.displayRoute, $0.latency, $0.time.formatted(date: .omitted, time: .standard)].joined(separator: "  ·  ") }
+          ?? localized(sample == nil ? "Awaiting probe" : "Probe failed")
     }
   }
   private func copyValue(_ value: String) {
@@ -1498,15 +1737,22 @@ private let cardInset: CGFloat = 7
       field.setAccessibilityLabel(title)
       fill(line([f, field]), in: api)
     }
-    api.addArrangedSubview(
-      FlatButton(localized("Save"), symbol: "checkmark") { [weak self] in self?.saveSettings() })
     fill(boxed(api), in: body)
   }
   private func updatePreferenceTrack(_ track: SegmentTrack, items: [(String, String)], key: String) {
     track.update(items.map { ($0.0, localized($0.1)) }, selected: defaults.string(forKey: key) ?? items[0].0) {
       [weak self, weak track] choice in
       guard let self, let track else { return }
+      guard self.defaults.string(forKey: key) != choice else { return }
       self.defaults.set(choice, forKey: key)
+      if key == "panelAccent" {
+        self.saveButton.bezelColor = Ink.accent
+        func recolor(_ view: NSView) {
+          if view is SegmentTrack { view.needsLayout = true }
+          view.subviews.forEach(recolor)
+        }
+        recolor(self.view)
+      }
       self.applyAppearance()
       self.updatePreferenceTrack(track, items: items, key: key)
       self.monitor.onChange(.all)
@@ -1527,7 +1773,7 @@ private let cardInset: CGFloat = 7
     box.state = state == .enabled ? .on : state == .requiresApproval ? .mixed : .off
     if state == .requiresApproval { tell(localized("Allow Hopiris in Login Items")) }
   }
-  private func saveSettings() {
+  @objc private func saveSettings() {
     guard let portField, let secretField, let proxyField else { return }
     let input = proxyField.stringValue.trimmingCharacters(in: .whitespaces)
     guard let port = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port),

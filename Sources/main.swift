@@ -6,8 +6,8 @@ private struct MenuBarGraphic: Equatable {
     init(_ bytes: Double) {
       idle = bytes < 1000
       let compact = speed(bytes, compact: true)
-      number = idle ? "0" : String(compact.dropLast())
-      unit = idle ? "K" : String(compact.suffix(1))
+      number = String(compact.dropLast())
+      unit = String(compact.suffix(1))
     }
   }
 
@@ -70,13 +70,31 @@ private struct MenuBarGraphic: Equatable {
   }
 }
 
+private enum AppBuild {
+  static let url = Bundle.main.bundleURL.standardizedFileURL
+  static let identifier = Bundle.main.bundleIdentifier
+  static let number = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init) ?? 0
+  static let installationURLs = FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask])
+    .map { $0.appendingPathComponent(url.lastPathComponent).standardizedFileURL }
+
+  static func number(at url: URL) -> Int? {
+    let plist = url.appendingPathComponent("Contents/Info.plist")
+    guard let identifier, let info = NSDictionary(contentsOf: plist),
+      info["CFBundleIdentifier"] as? String == identifier,
+      let value = info["CFBundleVersion"] as? String else { return nil }
+    return Int(value)
+  }
+}
+
 @MainActor final class MenuApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   let monitor = Monitor(), popover = NSPopover()
   lazy var panel = Panel(monitor)
   var item: NSStatusItem!
   private var graphic: MenuBarGraphic?
+  private var openingUpdate = false
   private var outsideClickMonitor: Any?, escapeMonitor: Any?
   func applicationDidFinishLaunching(_ notification: Notification) {
+    _ = AppBuild.number // Capture the running build before Finder replaces the bundle.
     let menu = NSMenu()
     menu.addItem(withTitle: "Hopiris", action: nil, keyEquivalent: "").submenu = NSMenu(title: "Hopiris")
     let edit = NSMenu(title: localized("Edit"))
@@ -130,7 +148,7 @@ private struct MenuBarGraphic: Equatable {
       if monitor.total != nil, monitor.config?.mode?.lowercased() == "direct" { node = localized("Direct") }
       else if let tag = monitor.primaryOutbounds.first, monitor.total != nil {
         let leaf = selectedPath(from: tag, in: monitor.proxies).last ?? tag
-        node = [menuNodeName(leaf), monitor.proxies[leaf]?.latency].compactMap { $0 }.joined(separator: "  ")
+        node = [leaf, monitor.proxies[leaf]?.latency].compactMap { $0 }.joined(separator: "  ")
       } else { node = "—" }
     }
     let next = MenuBarGraphic(
@@ -162,8 +180,26 @@ private struct MenuBarGraphic: Equatable {
       popover.performClose(nil)
       return
     }
+    guard !openingUpdate else { return }
+    if let updated = ([AppBuild.url] + AppBuild.installationURLs).first(where: {
+      (AppBuild.number(at: $0) ?? 0) > AppBuild.number
+    }) {
+      openingUpdate = true
+      let config = NSWorkspace.OpenConfiguration()
+      config.createsNewApplicationInstance = true
+      config.arguments = ["--handoff-from", String(getpid())]
+      NSWorkspace.shared.openApplication(at: updated, configuration: config) { [weak self] _, error in
+        Task { @MainActor in
+          self?.openingUpdate = false
+          if let error { NSAlert(error: error).runModal() }
+        }
+      }
+      return
+    }
     _ = panel.view
     monitor.setOpen(true)
+    let screen = b.window?.screen ?? NSScreen.main
+    if let screen { panel.prepareToShow(availableHeight: screen.visibleFrame.height - 20) }
     NSApp.activate(ignoringOtherApps: true)
     popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
     if let window = panel.view.window, window.canBecomeKey { window.makeKey() }
@@ -198,6 +234,28 @@ private struct MenuBarGraphic: Equatable {
 }
 
 @main struct Entry {
+  @MainActor private static func takeOver(_ fd: Int32) -> Bool {
+    guard let id = AppBuild.identifier else { return false }
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+      .filter { $0.processIdentifier != getpid() && !$0.isTerminated }
+    guard running.count == 1, let old = running.first, let source = old.bundleURL else { return false }
+    let args = CommandLine.arguments
+    let requested = args.count == 3 && args[1] == "--handoff-from" && args[2] == String(old.processIdentifier)
+    let installedUpgrade = AppBuild.installationURLs.contains(AppBuild.url)
+      && source.standardizedFileURL != AppBuild.url
+      && AppBuild.number(at: source).map { $0 < AppBuild.number } == true
+    guard requested || installedUpgrade else { return false }
+    guard old.terminate() || old.isTerminated else { return false }
+    // Only an upgrade waits. Ordinary duplicate launches still return immediately.
+    let deadline = ProcessInfo.processInfo.systemUptime + 5
+    repeat {
+      if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+      if errno != EWOULDBLOCK { return false }
+      usleep(40_000)
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    return false
+  }
+
   @MainActor static func main() {
     // macOS gives each login session a user-specific temporary directory. Keep the
     // lock file in place so concurrent launches always contend for the same inode.
@@ -206,7 +264,7 @@ private struct MenuBarGraphic: Equatable {
     let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
     guard fd >= 0 else { return }
     defer { close(fd) }
-    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 || (errno == EWOULDBLOCK && takeOver(fd)) else { return }
 
     let application = NSApplication.shared
     let delegate = MenuApp()

@@ -458,6 +458,11 @@ struct TerminalProxy {
       }
     }
   }
+  func receiveConnections(_ snapshot: Snapshot) {
+    flows.ingest(snapshot.connections ?? [], at: ProcessInfo.processInfo.systemUptime)
+    detailsStatus = ""
+    onChange(.connections)
+  }
   private func startDetails() {
     stopDetails()
     startRoutePolling()
@@ -465,11 +470,7 @@ struct TerminalProxy {
       while !Task.isCancelled {
         do {
           try await stream("connections") { data in
-            let now = ProcessInfo.processInfo.systemUptime
-            let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
-            flows.ingest(snapshot.connections ?? [], at: now)
-            detailsStatus = ""
-            onChange(.connections)
+            receiveConnections(try JSONDecoder().decode(Snapshot.self, from: data))
           }
         } catch {
           if Task.isCancelled { return }
@@ -561,6 +562,7 @@ struct TerminalProxy {
     logState = localized("Connecting…")
     logJob = Task { [self] in
       var retry: UInt64 = 1
+      var refreshPending = false
       while !Task.isCancelled {
         let observer = SocketObserver { [weak self] in
           Task { @MainActor in
@@ -576,7 +578,13 @@ struct TerminalProxy {
               retry = 1
               events.insert(event, at: 0)
               if events.count > 100 { events.removeLast() }
-              onChange(.connections)
+              guard open, !refreshPending else { return }
+              refreshPending = true
+              Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                refreshPending = false
+                if open && generation == logGeneration { onChange(.connections) }
+              }
             }
           }
         } catch {

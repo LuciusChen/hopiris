@@ -20,6 +20,7 @@
 "Sampling…" = "正在采样";
 "Save" = "保存";
 "Settings" = "设置";
+"Hopiris %@ · Build %@" = "Hopiris %@ · 构建 %@";
 "Standalone client unavailable" = "独立客户端不可用";
 "Switching nodes…" = "正在切换节点…";
 "Testing URL latency…" = "正在测试 URL 延迟…";
@@ -40,7 +41,8 @@
 "Core log stream unavailable" = "核心日志流不可用";
 "Destination" = "目标地址";
 "Enter the HTTP or mixed inbound port to copy the command." = "填写 HTTP 或 mixed 入站端口后即可复制命令。";
-"Errors" = "异常";
+"Retains up to 100 recent sing-box warnings and errors." = "保留最近最多 100 条 sing-box 告警和错误日志。";
+"Alerts" = "异常";
 "Latencies updated" = "出口延迟已更新";
 "Local HTTP proxy port" = "本机 HTTP 代理端口";
 "Manual" = "手动";
