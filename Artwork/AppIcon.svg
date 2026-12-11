@@ -1,0 +1,68 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.18" y1="0" x2="0.82" y2="1">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="48%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#0B1124"/>
+    </linearGradient>
+    <radialGradient id="g1" cx="26%" cy="20%" r="62%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2" cx="82%" cy="86%" r="58%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.42)"/>
+      <stop offset="45%" stop-color="rgba(255,255,255,0.06)"/>
+      <stop offset="100%" stop-color="rgba(56,189,248,0.16)"/>
+    </linearGradient>
+    <linearGradient id="glass-arc" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <linearGradient id="left" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#93C5FD"/>
+    </linearGradient>
+    <linearGradient id="right" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#C7D2FE"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <radialGradient id="notch" cx="0.65" cy="0.52" r="0.34">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="cshadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="26" stdDeviation="24" flood-color="rgba(4, 10, 30, 0.42)"/>
+    </filter>
+    <clipPath id="clip">
+      <rect x="100" y="100" width="824" height="824" rx="186" ry="186"/>
+    </clipPath>
+  </defs>
+  <!-- macOS Squircle Base -->
+  <g clip-path="url(#clip)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#g1)"/>
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#g2)"/>
+    <!-- Subtle Liquid Glass Top Arc -->
+    <ellipse cx="512" cy="110" rx="440" ry="260" fill="url(#glass-arc)"/>
+    <!-- Subtle Glow Behind Cube Notch -->
+    <circle cx="628" cy="542" r="210" fill="url(#notch)"/>
+  </g>
+  <!-- Crisp Inner Specular Border -->
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <!-- Exact sing-box 4-Face Cube with Directional 3D Shading -->
+  <g filter="url(#cshadow)" transform="translate(218.53, 697.73) scale(4.55)">
+    <path d="M58.0215912,-90.6924973c4.5599976,-2.6399994,8.7600021,-2.6399994,13.1999969,0l38.640007,21.9599991l-17.640007,9.9599953L46.8615913,-84.3324966L58.0215912,-90.6924973z" fill="url(#top)"/>
+    <path d="M64.9815903,-43.4124985L21.5415916,-68.6124954l17.8799973,-10.4400101L85.0215836,-53.732502L64.9815903,-43.4124985z" fill="url(#top)"/>
+    <path d="M59.8215904,13.9474993L18.5415916,-9.5724993c-3.3600016,-2.0400009,-4.5600023,-3.8400011,-4.5600023,-7.1999998v-44.4000015l45.8400002,26.2799988V13.9474993z" fill="url(#left)"/>
+    <path d="M115.0215836,-16.7724991c0,3.3599987,-1.1999969,5.1599989,-4.5599899,7.1999998L69.1815872,13.8274994v-48.7200012l18.2399979,-10.4399986v16.5600014c0,2.0399971,1.3200073,3.9599991,3.2400055,4.5599976c3.1200027,0.9600029,6.1200027,-1.4399986,6.1200027,-4.4399986v-21.9599991l18.2399902,-10.4399986V-16.7724991z" fill="url(#right)"/>
+  </g>
+</svg>

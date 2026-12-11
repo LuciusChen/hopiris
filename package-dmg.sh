@@ -32,7 +32,7 @@ mkdir -p "$volume/Source/$project/$schemes"
 cp "$project/project.pbxproj" "$volume/Source/$project/"
 cp "$project/$schemes/Hopiris.xcscheme" "$volume/Source/$project/$schemes/"
 
-hdiutil create -quiet -fs HFS+ -volname Hopiris -srcfolder "$volume" -format UDZO "$stage/$filename"
+hdiutil create -quiet -fs HFS+ -volname Hopiris -srcfolder "$volume" -format ULMO "$stage/$filename"
 mkdir "$mountpoint"
 hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mountpoint" "$stage/$filename"
 mounted=true

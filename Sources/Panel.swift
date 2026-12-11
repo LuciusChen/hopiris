@@ -293,44 +293,47 @@ extension Connection {
   }
 }
 
-@MainActor private final class ConnectionRow {
+private final class ConnectionRow: NSTableRowView {
   let button = FlatButton()
-  private let icon = NSImageView(), title = label("", size: 12, weight: .semibold)
-  private let subtitle = label("", size: 10.5), exit = label("", size: 11, weight: .medium)
-  private let rate = label("", size: 10, numeric: true), region = TileBadge()
+  private let icon = NSImageView(), client = label("", size: 12, weight: .semibold)
+  private let subtitle = label("", size: 10.5), exit = NodeLabel(labelWithString: "")
+  private let rate = label("", size: 10, numeric: true)
   private static let icons: NSCache<NSString, NSImage> = {
     let cache = NSCache<NSString, NSImage>()
     cache.countLimit = 160
     return cache
   }()
   init() {
+    super.init(frame: .zero)
+    button.frame = bounds
+    button.autoresizingMask = [.width, .height]
+    addSubview(button)
     let identity = column(0), outgoing = column(1)
-    identity.addArrangedSubview(title)
-    identity.addArrangedSubview(subtitle)
     outgoing.alignment = .trailing
-    outgoing.addArrangedSubview(line([region, exit], gap: 3))
-    outgoing.addArrangedSubview(rate)
+    for field in [client, subtitle] { identity.addArrangedSubview(field) }
+    for field in [exit, rate] { outgoing.addArrangedSubview(field) }
+    exit.font = .systemFont(ofSize: 11, weight: .medium)
+    exit.lineBreakMode = .byTruncatingTail
     subtitle.textColor = Ink.muted
     rate.textColor = Ink.muted
     icon.imageScaling = .scaleProportionallyUpOrDown
-    let stack = line([icon, identity, space(), outgoing], gap: 6)
-    pin(stack, to: button, x: 4)
+    pin(line([icon, identity, space(), outgoing], gap: 6), to: button, x: 4)
     NSLayoutConstraint.activate([
       icon.widthAnchor.constraint(equalToConstant: 21), icon.heightAnchor.constraint(equalToConstant: 21),
-      outgoing.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor, multiplier: 0.34),
-      button.heightAnchor.constraint(equalToConstant: 34)
+      outgoing.widthAnchor.constraint(lessThanOrEqualTo: button.widthAnchor, multiplier: 0.34)
     ])
   }
+  required init?(coder: NSCoder) { fatalError() }
   func show(_ title: String, subtitle: String, outbound: String, speed: String = "",
     bundle: String? = nil, fallback: String, warn: Bool = false, help: String,
     action: @escaping () -> Void) {
-    self.title.stringValue = title
-    self.subtitle.stringValue = subtitle
+    if client.stringValue != title { client.stringValue = title }
+    if self.subtitle.stringValue != subtitle { self.subtitle.stringValue = subtitle }
+    exit.show(outbound, node: !warn)
     self.subtitle.isHidden = subtitle.isEmpty
-    region.showName(outbound, node: !warn, in: exit)
-    exit.textColor = warn ? Ink.warning : .secondaryLabelColor
-    rate.stringValue = speed
     rate.isHidden = speed.isEmpty
+    exit.textColor = warn ? Ink.warning : .secondaryLabelColor
+    if rate.stringValue != speed { rate.stringValue = speed }
     let key = (bundle ?? fallback) as NSString
     if let cached = Self.icons.object(forKey: key) { icon.image = cached }
     else {
@@ -382,28 +385,6 @@ private final class TileBadge: NSTextField {
     setContentHuggingPriority(.required, for: .horizontal)
   }
   required init?(coder: NSCoder) { fatalError() }
-  private var lastNode: String?
-  func showName(_ text: String, node: Bool, in field: NSTextField) {
-    guard node else {
-      lastNode = nil
-      isHidden = true
-      field.stringValue = text
-      return
-    }
-    guard lastNode != text else { return }
-    lastNode = text
-    let code = regionCode(text)
-    let clean = text.first.flatMap(flagCode) == nil ? text : String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
-    field.stringValue = clean.isEmpty ? text : clean
-    isHidden = code == nil || field.stringValue.uppercased() == code
-    stringValue = code ?? ""
-    switch code {
-    case "HK", "JP": tint = .systemRed
-    case "SG": tint = Ink.green
-    case "TW": tint = .systemBlue
-    default: tint = Ink.tileText
-    }
-  }
   override var intrinsicContentSize: NSSize {
     let size = super.intrinsicContentSize
     return NSSize(width: size.width + 6, height: size.height)
@@ -417,15 +398,58 @@ private final class TileBadge: NSTextField {
   }
 }
 
+// Keep the region pill inside the text field, including its width when the node name is truncated.
+private final class NodeLabel: NSTextField {
+  private var lastNode: String?
+  private var badge: NSAttributedString?
+  func show(_ text: String, node: Bool = false) {
+    if node ? lastNode == text : lastNode == nil && stringValue == text { return }
+    lastNode = node ? text : nil
+    let clean = node && text.first.flatMap(flagCode) != nil
+      ? String(text.dropFirst()).trimmingCharacters(in: .whitespaces) : text
+    stringValue = clean.isEmpty ? text : clean
+    badge = nil
+    if node, let code = regionCode(text), code != stringValue.uppercased() {
+      let tint: NSColor
+      switch code {
+      case "HK", "JP": tint = .systemRed
+      case "SG": tint = Ink.green
+      case "TW": tint = .systemBlue
+      default: tint = Ink.tileText
+      }
+      badge = NSAttributedString(string: code, attributes: [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold), .foregroundColor: tint])
+    }
+    invalidateIntrinsicContentSize()
+    needsDisplay = true
+  }
+  override var intrinsicContentSize: NSSize {
+    var size = super.intrinsicContentSize
+    if let badge { size.width += ceil(badge.size().width) + 9 }
+    return size
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    guard let badge else { super.draw(dirtyRect); return }
+    let size = badge.size()
+    let pill = NSRect(x: 0, y: floor(bounds.midY - size.height / 2), width: ceil(size.width) + 6, height: size.height)
+    let tint = badge.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+    tint?.withAlphaComponent(0.14).setFill()
+    NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
+    badge.draw(at: NSPoint(x: 3, y: pill.minY))
+    let left = pill.maxX + 3
+    cell?.draw(withFrame: NSRect(x: left, y: 0, width: max(0, bounds.width - left), height: bounds.height), in: self)
+  }
+}
+
 private final class RouteTile: NSView {
   enum Style { case wide, primary, outbound, peer, compact }
   private(set) var style: Style?
   let button = FlatButton()
   private lazy var copy = FlatButton("", symbol: "doc.on.doc", help: localized("Copy"))
-  let caption = label("", size: 10, weight: .semibold), name = label("", weight: .semibold)
+  let caption = label("", size: 10, weight: .semibold), name = NodeLabel(labelWithString: "")
   let detail = label("", size: 10, numeric: true), metric = label("", size: 20, weight: .bold, numeric: true)
   let note = label("", size: 10, numeric: true), address = label("", size: 10, numeric: true)
-  let bar = LatencyBar(), chevron = symbol("chevron.right", 8), region = TileBadge(), route = TileBadge()
+  let bar = LatencyBar(), chevron = symbol("chevron.right", 8), route = TileBadge()
   private lazy var footer: NSStackView = {
     let stack = column(1), divider = Surface(Ink.hair)
     divider.heightAnchor.constraint(equalToConstant: 1).isActive = true
@@ -440,6 +464,8 @@ private final class RouteTile: NSView {
   init() {
     super.init(frame: .zero)
     pin(button, to: self)
+    name.lineBreakMode = .byTruncatingTail
+    name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     for field in [caption, detail, note, address] { field.textColor = Ink.tileText }
     metric.setContentCompressionResistancePriority(.required, for: .horizontal)
     bar.heightAnchor.constraint(equalToConstant: 4).isActive = true
@@ -451,14 +477,13 @@ private final class RouteTile: NSView {
     self.style = style
     content?.removeFromSuperview()
     let stack = column(style == .compact ? 1 : 4)
-    let title = line([region, name], gap: 5)
     let primary = style == .primary || style == .wide
     name.font = .systemFont(ofSize: primary ? 17 : style == .compact ? 12 : 14, weight: .semibold)
     let root: NSStackView
     switch style {
     case .wide:
       fill(line([caption, detail, space()], gap: 5), in: stack)
-      fill(title, in: stack)
+      fill(name, in: stack)
       fill(bar, in: stack)
       let stats = column(2)
       stats.alignment = .trailing
@@ -472,7 +497,7 @@ private final class RouteTile: NSView {
     case .primary, .outbound:
       fill(line([caption, space(), chevron]), in: stack)
       stack.addArrangedSubview(space())
-      fill(title, in: stack)
+      fill(name, in: stack)
       fill(bar, in: stack)
       fill(detail, in: stack)
       root = stack
@@ -485,15 +510,11 @@ private final class RouteTile: NSView {
       root = stack
     case .compact:
       fill(line([caption, space(), route], gap: 2), in: stack)
-      fill(title, in: stack)
+      fill(name, in: stack)
       root = stack
     }
     content = root
     pin(root, to: self, x: style == .wide ? 14 : primary ? 12 : 9, y: style == .compact ? 5 : 9)
-  }
-
-  func showName(_ text: String, node: Bool = false) {
-    region.showName(text, node: node, in: name)
   }
 
   func showAddress(_ ip: String?, copyAction: @escaping (String) -> Void) {
@@ -530,13 +551,14 @@ private final class RouteTile: NSView {
   }
 }
 
-@MainActor private func boxed(_ child: NSView, inset: CGFloat = 7) -> NSView {
+private let cardInset: CGFloat = 7
+@MainActor private func boxed(_ child: NSView, inset: CGFloat = cardInset) -> NSView {
   let box = Surface(Ink.tile, 12)
   pin(child, to: box, x: inset, y: inset)
   return box
 }
 
-@MainActor final class Panel: NSViewController, NSSearchFieldDelegate {
+@MainActor final class Panel: NSViewController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
   private enum Page: Equatable {
     case home
     case group(String)
@@ -570,10 +592,46 @@ private final class RouteTile: NSView {
   private let connection = label("●", size: 9), down = label("—", size: 12, numeric: true),
     up = label("—", size: 12, numeric: true)
   private let spark = Sparkline(), test = FlatButton(localized("Test"), symbol: "bolt")
-  private let scroll = PanelScrollView(), document = Surface(.clear), body = column(8)
-  private let recentStack = column(0)
-  private var recentRows: [ConnectionRow] = []
-  private var visibleRows = 0
+  private let scroll = PanelScrollView(), document = Surface(.clear)
+  private let body = column(8)
+  private let listHeader = line(gap: 3), listTools = line(), listContents = column(4)
+  private let detailHost = NSTableRowView(), detailFields = column(4)
+  private lazy var detailView = boxed(detailFields)
+  private lazy var listTitle = heading("")
+  private lazy var allConnections = FlatButton(localized("All connections"), symbol: "chevron.right") { [weak self] in self?.navigate(.connections) }
+  private lazy var listCard: NSView = {
+    for view in [listTitle, space(), pause] { listHeader.addArrangedSubview(view) }
+    for view in [space(), appFilter] { listTools.addArrangedSubview(view) }
+    allConnections.imagePosition = .imageTrailing
+    recentHint.textColor = Ink.muted
+    for view in [listHeader, listTools, recentHint, allConnections] { fill(view, in: listContents) }
+    return boxed(listContents)
+  }()
+  private lazy var recentList: NSTableView = {
+    let table = NSTableView()
+    let column = NSTableColumn(identifier: .init("connection"))
+    column.resizingMask = .autoresizingMask
+    table.addTableColumn(column)
+    table.headerView = nil
+    table.style = .plain
+    table.backgroundColor = .clear
+    table.selectionHighlightStyle = .none
+    table.intercellSpacing = .zero
+    table.rowHeight = 34
+    table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+    table.delegate = self
+    table.dataSource = self
+    listContents.insertArrangedSubview(table, at: 2)
+    table.widthAnchor.constraint(equalTo: listContents.widthAnchor).isActive = true
+    return table
+  }()
+  private lazy var listHeight: NSLayoutConstraint = {
+    let height = recentList.heightAnchor.constraint(equalToConstant: 0)
+    height.isActive = true
+    return height
+  }()
+  private var recycledRows: [ConnectionRow] = []
+  private var listed: [Entry] = [], detailRow: Int?
   private let recentHint = label("", size: 11), status = label("", size: 11),
     modesFallback = label("—", size: 12)
   private var scrollHeight: NSLayoutConstraint!
@@ -630,6 +688,13 @@ private final class RouteTile: NSView {
     spark.setAccessibilityLabel(localized("60-second throughput"))
     test.toolTip = localized("Measure outbound URL latency")
     test.run = { [weak self] in self?.monitor.testExits() }
+    pause.run = { [weak self] in
+      guard let self else { return }
+      self.frozen = self.frozen == nil ? self.entries() : nil
+      self.displayedFilter = ""
+      self.refresh()
+    }
+    appFilter.run = { [weak self] in self?.chooseApp() }
     search.delegate = self
     search.sendsSearchStringImmediately = true
     search.font = .systemFont(ofSize: 12)
@@ -710,6 +775,9 @@ private final class RouteTile: NSView {
     return true
   }
   func resetNavigation() {
+    expanded = nil
+    clearConnections()
+    displayedFilter = ""
     guard currentPage != .home else { return }
     trail = [.home]
     buildPage()
@@ -734,7 +802,9 @@ private final class RouteTile: NSView {
     scroll.reflectScrolledClipView(scroll.contentView)
   }
   private func buildPage() {
-    clear(body)
+    let listing = currentPage == .home || currentPage == .connections
+    if !listing || listCard.superview !== body { clear(body) }
+    if !listing { clearConnections() }
     displayedFilter = ""
     frozen = nil
     expanded = nil
@@ -751,12 +821,7 @@ private final class RouteTile: NSView {
     secondaryTest.isHidden = !isGroup
     footer.isHidden = settings
     switch currentPage {
-    case .home:
-      fill(cards, in: body)
-      fill(quick, in: body)
-      fill(strip, in: body)
-      buildConnections()
-    case .connections: buildConnections()
+    case .home, .connections: buildConnections()
     case .group(let name):
       secondaryTitle.stringValue = name
       addSearch("Search nodes")
@@ -784,6 +849,7 @@ private final class RouteTile: NSView {
     tabs.update(items, selected: activeTab) { [weak self] in self?.changeTab($0) }
   }
   private func addSearch(_ key: String) {
+    search.isHidden = false
     search.placeholderString = localized(key)
     search.setAccessibilityLabel(localized(key))
     fill(search, in: body)
@@ -808,43 +874,47 @@ private final class RouteTile: NSView {
     refresh()
     scrollToTop()
   }
-  private func fieldsView(_ fields: [(String, String)]) -> NSStackView {
-    let stack = column(4)
-    for (k, v) in fields where !v.isEmpty {
-      let f = label(v, size: 11)
-      f.isSelectable = true
-      f.maximumNumberOfLines = 0
-      f.lineBreakMode = .byCharWrapping
-      fill(line([heading(k), f, space()]), in: stack)
+  private func fieldsView(_ fields: [(String, String)], reusing existing: NSStackView? = nil,
+    contentWidth: CGFloat? = nil) -> NSStackView {
+    let stack = existing ?? column(4)
+    let visible = fields.filter { !$0.1.isEmpty }
+    for (index, field) in visible.enumerated() {
+      if index == stack.arrangedSubviews.count {
+        let value = label("", size: 11)
+        value.isSelectable = true
+        value.maximumNumberOfLines = 0
+        value.lineBreakMode = .byCharWrapping
+        fill(line([heading(""), value, space()]), in: stack)
+      }
+      let row = stack.arrangedSubviews[index] as! NSStackView
+      let key = row.arrangedSubviews[0] as! NSTextField
+      let value = row.arrangedSubviews[1] as! NSTextField
+      key.stringValue = field.0
+      value.stringValue = field.1
+      if let contentWidth {
+        value.preferredMaxLayoutWidth = max(1, contentWidth - key.fittingSize.width - 2 * row.spacing)
+      }
+      row.isHidden = false
     }
+    for row in stack.arrangedSubviews.dropFirst(visible.count) { row.isHidden = true }
     return stack
   }
   private func buildConnections() {
-    clear(recentStack)
-    recentRows = []
-    if currentPage == .connections { addSearch("Search host, app or outbound") }
-    let card = column(4)
-    let header = line([heading(localized(currentPage == .home ? "Recent connections" : "Connections")), space()], gap: 3)
-    if currentPage == .home { header.addArrangedSubview(filters) }
-    header.addArrangedSubview(pause)
-    pause.run = { [weak self] in
-      guard let self else { return }
-      self.frozen = self.frozen == nil ? self.entries() : nil
-      self.displayedFilter = ""
-      self.refresh()
+    if listCard.superview !== body {
+      for view in [cards, quick, strip] { fill(view, in: body) }
+      addSearch("Search host, app or outbound")
+      fill(listCard, in: body)
     }
-    fill(header, in: card)
-    if currentPage == .connections { fill(line([filters, space(), appFilter]), in: card) }
-    appFilter.run = { [weak self] in self?.chooseApp() }
-    fill(recentStack, in: card)
-    recentHint.textColor = Ink.muted
-    fill(recentHint, in: card)
-    if currentPage == .home {
-      let all = FlatButton(localized("All connections"), symbol: "chevron.right") { [weak self] in self?.navigate(.connections) }
-      all.imagePosition = .imageTrailing
-      fill(all, in: card)
+    let home = currentPage == .home
+    for view in [cards, quick, strip, allConnections] { view.isHidden = !home }
+    listTools.isHidden = home
+    search.isHidden = home
+    listTitle.stringValue = localized(home ? "Recent connections" : "Connections")
+    let parent = home ? listHeader : listTools
+    if filters.superview !== parent {
+      filters.removeFromSuperview()
+      parent.insertArrangedSubview(filters, at: home ? 2 : 0)
     }
-    fill(boxed(card), in: body)
   }
   private func applyAppearance() {
     switch defaults.string(forKey: "panelAppearance") {
@@ -889,7 +959,7 @@ private final class RouteTile: NSView {
     let peers = change == .all || change == .peers
     let connections = change == .all || change == .connections || (change == .routes && filter == "proxy")
     if routes { updateModes() }
-    let previousRows = visibleRows
+    let previousCount = listed.count
     switch currentPage {
     case .home:
       if routes { refreshOutbounds() }
@@ -909,7 +979,7 @@ private final class RouteTile: NSView {
     status.toolTip = message
     let visibilityChanged = status.isHidden != message.isEmpty
     status.isHidden = message.isEmpty
-    if visibilityChanged || previousRows != visibleRows || [.all, .routes, .peers].contains(change) { resize() }
+    if visibilityChanged || previousCount != listed.count || [.all, .routes, .peers].contains(change) { resize() }
   }
   private func updateModes() {
     let config = monitor.config
@@ -1010,7 +1080,7 @@ private final class RouteTile: NSView {
     hero.bar.delay = direct ? nil : latency
     let pathText = path.joined(separator: " → ")
     hero.caption.stringValue = caption
-    hero.showName(direct ? localized("Direct") : leaf ?? localized("Controller unavailable"), node: !direct && leaf != nil)
+    hero.name.show(direct ? localized("Direct") : leaf ?? localized("Controller unavailable"), node: !direct && leaf != nil)
     hero.button.isEnabled = !direct
     hero.chevron.isHidden = direct
     hero.bar.isHidden = direct || latency == nil
@@ -1038,7 +1108,7 @@ private final class RouteTile: NSView {
       let node = monitor.proxies[leaf]
       let name = leaf.hasPrefix("IPv6 · ") ? String(leaf.dropFirst("IPv6 · ".count)) : leaf
       secondary.caption.stringValue = group
-      secondary.showName(name, node: true)
+      secondary.name.show(name, node: true)
       secondary.route.stringValue = node?.latency ?? ""
       let automatic = path.contains { monitor.proxies[$0]?.type.lowercased() == "urltest" }
       let method = automatic ? localized("Automatic") : monitor.proxies[group]?.type.lowercased() == "selector" ? localized("Manual") : monitor.proxies[group]?.type
@@ -1068,7 +1138,7 @@ private final class RouteTile: NSView {
     let color: NSColor? = result?.isDERP == true ? Ink.warning : route == localized("Direct") ? Ink.green : nil
     tail.tone = tall || result?.isDERP == true ? color : nil
     tail.route.tint = tail.tone
-    tail.showName(tall ? peerName : [peerName, result?.latency].compactMap { $0 }.joined(separator: "  ·  "))
+    tail.name.show(tall ? peerName : [peerName, result?.latency].compactMap { $0 }.joined(separator: "  ·  "))
     tail.name.textColor = tail.dim ? Ink.tileText : .labelColor
     tail.metric.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
     tail.metric.stringValue = result?.latency ?? ""
@@ -1138,6 +1208,55 @@ private final class RouteTile: NSView {
     refresh()
     scrollToTop()
   }
+  private func clearConnections() {
+    guard !listed.isEmpty else { return }
+    listed.removeAll()
+    detailRow = nil
+    listHeight.constant = 0
+    recentList.reloadData()
+  }
+  func numberOfRows(in tableView: NSTableView) -> Int { listed.count + (detailRow == nil ? 0 : 1) }
+  func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+    row == detailRow ? ceil(detailView.fittingSize.height) : tableView.rowHeight
+  }
+  func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    row == detailRow ? detailView : nil
+  }
+  func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+    guard row != detailRow else { return detailHost }
+    let view = recycledRows.popLast() ?? ConnectionRow()
+    configure(view, at: row)
+    return view
+  }
+  func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow index: Int) {
+    if let row = rowView as? ConnectionRow { row.button.run = nil; recycledRows.append(row) }
+  }
+  private func configure(_ row: ConnectionRow, at index: Int) {
+    let entry = listed[index - (detailRow.map { $0 < index } == true ? 1 : 0)]
+    let select: () -> Void = { [weak self] in
+      guard let self else { return }
+      self.expanded = self.expanded?.id == entry.id ? nil : entry
+      self.displayedFilter = ""
+      self.refresh()
+    }
+    switch entry {
+    case .flow(let flow):
+      let c = flow.connection
+      let chain = c.chains ?? []
+      let identity = c.rowIdentity(mergeApps: self.mergeApps)
+      row.show(identity.title, subtitle: identity.subtitle, outbound: chain.first ?? "—",
+        speed: currentPage == .connections ? speed(flow.rate.down + flow.rate.up) : "",
+        bundle: c.metadata.appBundlePath, fallback: identity.symbol,
+        help: [c.metadata.processSource, c.target, chain.first].compactMap { $0 }.joined(separator: " · "), action: select)
+      row.alphaValue = frozen == nil && !monitor.flows.isActive(flow.id) ? 0.65 : 1
+    case .log(let e):
+      row.show(e.destination ?? e.summary, subtitle: localized("Core log"), outbound: e.destination == nil ? e.severity : e.summary,
+        fallback: "exclamationmark.triangle.fill", warn: true, help: e.text, action: select)
+      row.alphaValue = 1
+    }
+    row.button.chosen = expanded?.id == entry.id
+  }
   private func refreshRecent() {
     let trackingLog = monitor.logState.isEmpty
     let count = frozen?.filter { if case .log = $0 { return true }; return false }.count ?? monitor.events.count
@@ -1154,9 +1273,9 @@ private final class RouteTile: NSView {
     pause.toolTip = localized(frozen == nil ? "Pause list" : "Resume list")
     pause.setAccessibilityLabel(pause.toolTip)
     appFilter.title = appName ?? localized("All apps")
-    let hovering = recentStack.window.map {
-      recentStack.visibleRect.contains(recentStack.convert($0.mouseLocationOutsideOfEventStream, from: nil))
-    } ?? false
+    let hovering = !listed.isEmpty && (recentList.window.map {
+      recentList.visibleRect.intersection(recentList.bounds).contains(recentList.convert($0.mouseLocationOutsideOfEventStream, from: nil))
+    } ?? false)
     let freezeHover = defaults.object(forKey: "hoverFreeze") as? Bool ?? true
     if displayedFilter == filter, hovering, freezeHover { return }
     displayedFilter = filter
@@ -1182,47 +1301,25 @@ private final class RouteTile: NSView {
     if let expanded, !result.contains(where: { $0.id == expanded.id }) {
       result.insert(expanded, at: 0)
     }
-    visibleRows = result.count
-    while recentRows.count < result.count {
-      let row = ConnectionRow()
-      fill(row.button, in: recentStack)
-      recentRows.append(row)
+    let nextDetail = expanded.flatMap { entry in result.firstIndex { $0.id == entry.id }.map { $0 + 1 } }
+    let detailChanged = nextDetail != detailRow || detailRow.map { listed[$0 - 1].id } != expanded?.id
+    let countChanged = listed.count != result.count
+    listed = result
+    if detailChanged {
+      detailRow = nextDetail
+      if let expanded {
+        _ = fieldsView(expanded.fields, reusing: detailFields, contentWidth: recentList.bounds.width - 2 * cardInset)
+      }
     }
-    for (i, row) in recentRows.enumerated() { row.button.isHidden = i >= result.count }
-    let detailView = recentStack.arrangedSubviews.first { $0.identifier?.rawValue.hasPrefix("connection:") == true }
-    let detailID = expanded.map { "connection:" + $0.id }
-    if let detailView, detailView.identifier?.rawValue != detailID { detailView.removeFromSuperview() }
-    for (i, entry) in result.enumerated() {
-      let row = recentRows[i]
-      let select: () -> Void = { [weak self] in
-        guard let self else { return }
-        self.expanded = self.expanded?.id == entry.id ? nil : entry
-        self.displayedFilter = ""
-        self.refresh()
-      }
-      switch entry {
-      case .flow(let flow):
-        let c = flow.connection
-        let chain = c.chains ?? []
-        let identity = c.rowIdentity(mergeApps: mergeApps)
-        row.show(identity.title, subtitle: identity.subtitle, outbound: chain.first ?? "—",
-          speed: currentPage == .connections ? speed(flow.rate.down + flow.rate.up) : "",
-          bundle: c.metadata.appBundlePath, fallback: identity.symbol,
-          help: [c.metadata.processSource, c.target, chain.first].compactMap { $0 }.joined(separator: " · "), action: select)
-        row.button.alphaValue = frozen == nil && !monitor.flows.isActive(flow.id) ? 0.65 : 1
-      case .log(let e):
-        row.show(e.destination ?? e.summary, subtitle: localized("Core log"), outbound: e.destination == nil ? e.severity : e.summary,
-          fallback: "exclamationmark.triangle.fill", warn: true, help: e.text, action: select)
-        row.button.alphaValue = 1
-      }
-      row.button.chosen = expanded?.id == entry.id
-      if row.button.chosen, let detailID {
-        let detail = detailView.flatMap { $0.identifier?.rawValue == detailID ? $0 : nil } ?? boxed(fieldsView(entry.fields))
-        if recentStack.arrangedSubviews.indices.contains(i + 1), recentStack.arrangedSubviews[i + 1] === detail { continue }
-        detail.removeFromSuperview()
-        detail.identifier = .init(detailID)
-        recentStack.insertArrangedSubview(detail, at: i + 1)
-        detail.widthAnchor.constraint(equalTo: recentStack.widthAnchor).isActive = true
+    if detailChanged || countChanged {
+      listHeight.constant = CGFloat(listed.count) * recentList.rowHeight + (detailRow == nil ? 0 : ceil(detailView.fittingSize.height))
+      recentList.reloadData()
+    }
+    if !listed.isEmpty && !countChanged && !detailChanged {
+      for index in Range(recentList.rows(in: recentList.visibleRect)) ?? 0..<0 {
+        if let row = recentList.rowView(atRow: index, makeIfNecessary: false) as? ConnectionRow {
+          configure(row, at: index)
+        }
       }
     }
     recentHint.stringValue = filter == "errors"
