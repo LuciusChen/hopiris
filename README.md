@@ -4,7 +4,10 @@ A native macOS menu bar companion for sing-box. See which app opened a connectio
 
 [简体中文](README.zh-CN.md)
 
-<img src="Artwork/overview-en.png" width="404" alt="Hopiris overview with outbound nodes, a direct Tailscale peer, traffic rates, and recent connections (sample data)">
+<p>
+  <img src="Artwork/overview-en.png" width="370" alt="Overview with outbound nodes, live traffic and recent connections (sample data)">
+  <img src="Artwork/tailnet-en.png" width="370" alt="Tailnet with a selected subnet router, its last measured DERP relay and latency, and a second online peer (sample data)">
+</p>
 
 ## Getting started
 

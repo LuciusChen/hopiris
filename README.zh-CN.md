@@ -4,7 +4,10 @@ Hopiris 是 sing-box 的独立 macOS 菜单栏应用。点开菜单栏即可查�
 
 [English](README.md)
 
-<img src="Artwork/overview-zh-Hans.png" width="404" alt="Hopiris 概览，显示出口节点、Tailscale 直连、上下行速率和最近连接（示例数据）">
+<p>
+  <img src="Artwork/overview-zh-Hans.png" width="370" alt="概览页显示出口节点、实时流量和最近连接（示例数据）">
+  <img src="Artwork/tailnet-zh-Hans.png" width="370" alt="Tailnet 页显示选中的子网路由器、最近测得的 DERP 中转和延迟，以及另一台在线设备（示例数据）">
+</p>
 
 ## 开始使用
 
@@ -48,7 +51,7 @@ open build/Hopiris.app
 - **终端代理**　复制可识别的本机 HTTP、mixed 或 SOCKS 代理命令。优先使用设置中填写的 HTTP/mixed 入站端口，其次使用控制器报告的端口与系统启用的回环代理。未发现端口时会打开设置。
 - **刷新与退出**　刷新重新读取控制器数据并刷新对端探测。电源图标退出 Hopiris，SFM 继续运行。
 
-<img src="Artwork/adaptive-outbounds.png" width="760" alt="原生首页浅色和深色截图，从上至下为单出口、单出口与 Tailscale、双出口、双出口与 Tailscale（示例数据）">
+<img src="Artwork/adaptive-outbounds-zh-Hans.png" width="760" alt="原生首页浅色和深色截图，从上至下为单出口、单出口与 Tailscale、双出口、双出口与 Tailscale（示例数据）">
 
 ## 打包
 
