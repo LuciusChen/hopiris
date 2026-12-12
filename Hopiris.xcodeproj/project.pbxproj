@@ -156,6 +156,7 @@
 			<array>
 				<string>E4CA7F44398C8B52448D2C62</string>
 				<string>DB8585F65F2DE9984E4FD7E3</string>
+				<string>B6D3F29FCA27BF894D486AFC</string>
 				<string>AF282AB67C3AB99D061C8042</string>
 			</array>
 			<key>isa</key>
@@ -361,6 +362,7 @@
 				<string>FCC11853A9D2A44617B5433D</string>
 				<string>445AFB9A10CBBAE48539A39F</string>
 				<string>CDE3B37CCA49E693B01BAF4C</string>
+				<string>B16883491D31E5288AAF437B</string>
 				<string>0A3E27B8CA818264D75C8D81</string>
 				<string>AF282AB67C3AB99D061C8041</string>
 			</array>
@@ -491,6 +493,67 @@
 			<string>0646B95CB49FADDE02F72A9A</string>
 			<key>isa</key>
 			<string>PBXBuildFile</string>
+		</dict>
+		<key>B6D3F29FCA27BF894D486AFC</key>
+		<dict>
+			<key>fileRef</key>
+			<string>B16883491D31E5288AAF437B</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
+		<key>B16883491D31E5288AAF437B</key>
+		<dict>
+			<key>children</key>
+			<array>
+				<string>6B6996884B7C62F439B58049</string>
+				<string>9F5F8F1F717401E6B388557C</string>
+				<string>6AFE0018D5D68211B19571C0</string>
+			</array>
+			<key>isa</key>
+			<string>PBXVariantGroup</string>
+			<key>name</key>
+			<string>InfoPlist.strings</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>6B6996884B7C62F439B58049</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>text.plist.strings</string>
+			<key>name</key>
+			<string>en</string>
+			<key>path</key>
+			<string>Resources/en.lproj/InfoPlist.strings</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>9F5F8F1F717401E6B388557C</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>text.plist.strings</string>
+			<key>name</key>
+			<string>zh-Hans</string>
+			<key>path</key>
+			<string>Resources/zh-Hans.lproj/InfoPlist.strings</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
+		<key>6AFE0018D5D68211B19571C0</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>text.plist.strings</string>
+			<key>name</key>
+			<string>zh-Hant</string>
+			<key>path</key>
+			<string>Resources/zh-Hant.lproj/InfoPlist.strings</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
 		</dict>
 	</dict>
 	<key>rootObject</key>

@@ -10,11 +10,11 @@
 "Controller returned HTTP %ld" = "控制器返回 HTTP %ld";
 "Could not save to Keychain." = "无法保存至钥匙串";
 "Disconnected" = "未连接";
+"Estimated %@ and Tailscale traffic" = "%@ 与独立 Tailscale 合并估算";
 "Enter a port from 1 to 65535." = "端口须为 1 至 65535";
-"Estimated sing-box and Tailscale traffic" = "sing-box 与独立 Tailscale 合并估算";
 "Include standalone Tailscale (estimate)" = "合并独立 Tailscale（估算）";
 "Invalid controller address" = "控制器地址无效";
-"Local Clash API port" = "本机 Clash API 端口";
+"Controller address" = "控制器地址";
 "No connections" = "暂无连接";
 "Peers counted separately" = "对端另计";
 "Sampling…" = "正在采样";
@@ -26,8 +26,8 @@
 "Testing URL latency…" = "正在测试 URL 延迟…";
 "Unknown destination" = "未知目标";
 "Waiting for data" = "等待读取";
-"sing-box traffic" = "sing-box 经手流量";
-"sing-box traffic · 3 s average" = "sing-box 经手流量 · 3 秒均值";
+"%@ traffic" = "%@ 经手流量";
+"%@ traffic · 3 s average" = "%@ 经手流量 · 3 秒均值";
 "Rule" = "规则";
 "Global" = "全局";
 "Direct" = "直连";
@@ -41,7 +41,7 @@
 "Core log stream unavailable" = "核心日志流不可用";
 "Destination" = "目标地址";
 "Enter the HTTP or mixed inbound port to copy the command." = "填写 HTTP 或 mixed 入站端口后即可复制命令。";
-"Retains up to 100 recent sing-box warnings and errors." = "保留最近最多 100 条 sing-box 告警和错误日志。";
+"Retains up to 100 recent warnings and errors." = "保留最近最多 100 条 告警和错误日志。";
 "Alerts" = "异常";
 "Latencies updated" = "出口延迟已更新";
 "Local HTTP proxy port" = "本机 HTTP 代理端口";
@@ -55,7 +55,7 @@
 "Outbound path" = "出口路径";
 "Proxy" = "代理";
 "Proxy command copied" = "已复制终端代理命令";
-"Quit Hopiris; SFM stays connected" = "退出 Hopiris，SFM 继续运行";
+"Quit Hopiris (the proxy keeps running)" = "退出 Hopiris，代理继续运行";
 "Recent connections" = "最近连接";
 "Refresh" = "刷新";
 "Refresh panel data and peer probe" = "刷新面板数据并重新探测对端";
@@ -70,6 +70,9 @@
 "This mode is unavailable in the active profile" = "当前配置未提供此模式";
 "Test nodes in this group" = "测试此组节点的延迟";
 "Timeout" = "超时";
+"Host name not found. Check DNS or try the device IP." = "无法解析主机名。请检查 DNS 或改填设备 IP。";
+"Can’t reach the Clash API. Check its listening address and port." = "无法连接 Clash API。请检查服务监听的地址和端口。";
+"macOS blocked HTTP for this address. Use HTTPS." = "macOS 已阻止该地址的 HTTP 连接，请使用 HTTPS。";
 "Reset" = "连接重置";
 "Refused" = "连接被拒绝";
 "Probing…" = "探测中…";
@@ -90,7 +93,6 @@
 "No matching nodes" = "没有匹配的节点";
 "This Mac" = "这台 Mac";
 "Show peer in overview" = "在概览中显示此设备";
-"Online" = "在线";
 "Offline" = "离线";
 "Copy" = "复制";
 "Copied" = "已复制";
@@ -99,7 +101,6 @@
 "Light" = "浅色";
 "Dark" = "深色";
 "Accent" = "强调色";
-"Blue" = "系统蓝";
 "Emerald" = "翡翠绿";
 "Peach" = "蜜桃橙";
 "Indigo" = "靛紫";
@@ -138,3 +139,4 @@
 "Last probe %@" = "上次探测 %@";
 "Subnet" = "子网";
 "Sign in to Tailscale" = "请登录 Tailscale";
+"Could not read Keychain." = "无法读取钥匙串";

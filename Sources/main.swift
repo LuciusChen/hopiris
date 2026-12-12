@@ -142,7 +142,7 @@ private enum AppBuild {
     } else {
       rate = includePeers ? nil : monitor.total
     }
-    let style = UserDefaults.standard.string(forKey: "menuStyle") ?? "dual"
+    let style = monitor.defaults.string(forKey: "menuStyle") ?? "dual"
     var node: String?
     if style == "node" {
       if monitor.total != nil, monitor.config?.mode?.lowercased() == "direct" { node = localized("Direct") }
@@ -154,22 +154,22 @@ private enum AppBuild {
     let next = MenuBarGraphic(
       up: rate.map { .init($0.up) }, down: rate.map { .init($0.down) },
       estimated: includePeers,
-      iconOnly: style == "icon" || style == "dual" && monitor.hideIdle && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
+      iconOnly: style == "icon" || style == "dual" && monitor.defaults.bool(forKey: "hideIdle") && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
       direct: monitor.config?.mode?.lowercased() == "direct", node: node,
-      dimIdle: UserDefaults.standard.object(forKey: "dimIdle") as? Bool ?? true)
+      dimIdle: monitor.defaults.bool(forKey: "dimIdle"))
     if next != graphic {
       item.button?.image = next.image()
       graphic = next
     }
     let scope =
       includePeers
-      ? localized("Estimated sing-box and Tailscale traffic") : localized("sing-box traffic")
+      ? localized("Estimated %@ and Tailscale traffic", monitor.coreName) : localized("%@ traffic", monitor.coreName)
     let readings =
       rate.map {
         localized("%1$@, upload %2$@, download %3$@", scope, speed($0.up), speed($0.down))
       } ?? scope
     let status =
-      readings + " · " + monitor.apiStatus
+      (monitor.controller.isLocal ? "" : monitor.controller.origin + " · ") + readings + " · " + monitor.apiStatus
       + (includePeers ? " · Tailscale " + monitor.peerStatus : "")
     item.button?.toolTip = status
     item.button?.setAccessibilityLabel(status)

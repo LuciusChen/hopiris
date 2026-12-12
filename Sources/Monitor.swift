@@ -12,34 +12,101 @@ func primaryInterfaceName() -> String? {
   return nil
 }
 
-enum AccessKey {
-  private static var base: [String: Any] {
-    [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "org.singboxmenu.controller",
-      kSecAttrAccount as String: "127.0.0.1",
-    ]
+struct ControllerAddress: Equatable {
+  let host: String
+  let origin: String
+  let isLocal: Bool
+
+  init?(_ input: String) {
+    let text = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let explicit = text.contains("://")
+    let address = explicit ? text : "http://" + text
+    guard address.range(of: #"^https?://([a-z0-9.-]+|\[[0-9a-f:.]+\])(:[0-9]{1,5})?/?$"#, options: .regularExpression) != nil,
+      let url = URLComponents(string: address), let scheme = url.scheme, let host = url.host,
+      explicit || url.port != nil else { return nil }
+    let port = url.port ?? (scheme == "https" ? 443 : 80)
+    guard (1...65535).contains(port) else { return nil }
+    let name = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    if name.contains(":") || name.allSatisfy({ $0.isNumber || $0 == "." }) {
+      guard isIPAddress(name), name != "0.0.0.0", name != "::" else { return nil }
+    } else {
+      guard name.count <= 253, name.split(separator: ".", omittingEmptySubsequences: false)
+        .allSatisfy({ (1...63).contains($0.count) && $0.first != "-" && $0.last != "-" }) else { return nil }
+    }
+    self.host = name
+    let authority = (name.contains(":") ? "[\(name)]" : name) + ":\(port)"
+    origin = scheme + "://" + authority
+    isLocal = ["127.0.0.1", "localhost", "::1"].contains(name)
   }
-  static func read() -> String {
-    var query = base
+
+  func account(in defaults: UserDefaults) -> String {
+    defaults.string(forKey: "keychain." + origin) ?? origin
+  }
+
+  static func load(_ defaults: UserDefaults) -> Self {
+    if let saved = defaults.string(forKey: "controllerAddress").flatMap(Self.init) { return saved }
+    // Builds 22–24 used UUIDs for Keychain accounts. Reuse them without reading other secrets.
+    struct Previous: Decodable {
+      let id, endpoint: String
+      let proxy, legacyAccount: String?
+    }
+    let port = defaults.integer(forKey: "port")
+    let local = Self("127.0.0.1:\(port)") ?? Self("127.0.0.1:9090")!
+    let address: Self
+    if let data = defaults.data(forKey: "profiles"),
+      let saved = try? JSONDecoder().decode([Previous].self, from: data), let first = saved.first {
+      let selected = defaults.string(forKey: "activeProfile")
+      let active = saved.first { $0.id == selected } ?? first
+      address = Self(active.endpoint) ?? local
+      for item in saved where item.id == active.id || item.endpoint != active.endpoint {
+        let account = item.legacyAccount ?? item.id
+        if account != item.endpoint { defaults.set(account, forKey: "keychain." + item.endpoint) }
+      }
+      if let proxy = first.proxy, let url = URL(string: proxy), url.host == "127.0.0.1", let port = url.port {
+        defaults.set(port, forKey: "httpProxyPort")
+      }
+    } else {
+      address = defaults.stringArray(forKey: "controllers")?.first.flatMap(Self.init) ?? local
+      defaults.set("127.0.0.1", forKey: "keychain." + local.origin)
+    }
+    defaults.set(address.origin, forKey: "controllerAddress")
+    return address
+  }
+}
+
+protocol ControllerKeys {
+  func read(_ account: String) throws -> String
+  func save(_ value: String, for account: String) throws
+}
+
+struct AccessKey: ControllerKeys {
+  private func base(_ account: String) -> [String: Any] {
+    [kSecClass as String: kSecClassGenericPassword,
+     kSecAttrService as String: "org.singboxmenu.controller", kSecAttrAccount as String: account]
+  }
+  func read(_ account: String) throws -> String {
+    var query = base(account)
     query[kSecReturnData as String] = true
     var result: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-      let data = result as? Data
-    else { return "" }
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecItemNotFound { return "" }
+    guard status == errSecSuccess, let data = result as? Data else { throw Failure(localized("Could not read Keychain.")) }
     return String(decoding: data, as: UTF8.self)
   }
-  static func save(_ value: String) -> Bool {
+  func save(_ value: String, for account: String) throws {
+    let base = base(account)
+    var status: OSStatus
     if value.isEmpty {
-      let code = SecItemDelete(base as CFDictionary)
-      return code == errSecSuccess || code == errSecItemNotFound
+      status = SecItemDelete(base as CFDictionary)
+      if status == errSecItemNotFound { return }
+    } else {
+      let attrs = [kSecValueData as String: Data(value.utf8)]
+      status = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
+      if status == errSecItemNotFound {
+        status = SecItemAdd(base.merging(attrs) { _, b in b } as CFDictionary, nil)
+      }
     }
-    let attrs = [kSecValueData as String: Data(value.utf8)]
-    let result = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
-    if result == errSecItemNotFound {
-      return SecItemAdd(base.merging(attrs) { _, b in b } as CFDictionary, nil) == errSecSuccess
-    }
-    return result == errSecSuccess
+    guard status == errSecSuccess else { throw Failure(localized("Could not save to Keychain.")) }
   }
 }
 
@@ -111,7 +178,25 @@ struct Failure: LocalizedError {
   init(_ message: String) { self.message = message }
 }
 
+func controllerError(_ error: Error) -> String {
+  if error is DecodingError { return localized("Invalid Clash API traffic response") }
+  guard let url = error as? URLError else { return error.localizedDescription }
+  switch url.code {
+  case .timedOut: return localized("Timeout")
+  case .cannotFindHost, .dnsLookupFailed: return localized("Host name not found. Check DNS or try the device IP.")
+  case .cannotConnectToHost: return localized("Can’t reach the Clash API. Check its listening address and port.")
+  case .appTransportSecurityRequiresSecureConnection: return localized("macOS blocked HTTP for this address. Use HTTPS.")
+  default: return url.localizedDescription
+  }
+}
+
 private final class SocketObserver: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+  static let shared = SocketObserver {}
+  // A controller must not redirect requests to a different endpoint.
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+  ) { completionHandler(nil) }
   let opened: @Sendable () -> Void
   init(_ opened: @escaping @Sendable () -> Void) { self.opened = opened }
   func urlSession(
@@ -154,15 +239,19 @@ struct TerminalProxy {
 @MainActor final class Monitor {
   enum Change { case all, traffic, connections, routes, peers, progress }
   var onChange: (Change) -> Void = { _ in }
-  var port = UserDefaults.standard.integer(forKey: "port")
-  var key: String
+  let defaults: UserDefaults
+  private let keys: ControllerKeys
+  private(set) var controller: ControllerAddress
+  private(set) var key: String?
   private let locateTailscale: () -> URL?
   private var tailscaleURL: URL?
   var hasTailscale: Bool { tailscaleURL != nil }
-  var mergePeers: Bool { hasTailscale && UserDefaults.standard.bool(forKey: "mergePeers") }
+  var mergePeers: Bool { hasTailscale && defaults.bool(forKey: "mergePeers") }
   private(set) var total: Rate?, history: [(TimeInterval, Rate)] = []
   private(set) var flows = Flows(), peers = Peers(), proxies: [String: Outbound] = [:]
   private(set) var config: ControllerConfig?
+  private(set) var isMihomo: Bool?
+  var coreName: String { isMihomo == true ? "Mihomo" : config?.declaredModes != nil ? "sing-box" : "Clash API" }
   private(set) var events: [CoreEvent] = [], logState = localized("Connecting…")
   private var logJob: Task<Void, Never>?, logGeneration = 0
   private var configRevision = 0, proxyRevision = 0
@@ -172,10 +261,11 @@ struct TerminalProxy {
   var testing: Bool { operation == .testing }
   private(set) var probes: [String: (time: Date, result: ProbeResult?)] = [:]
   private(set) var probingPeer: String?
-  var preferredPeer: String? { UserDefaults.standard.string(forKey: "preferredPeer") }
+  var preferredPeer: String? { defaults.string(forKey: "preferredPeer") }
   var peerID: String? {
     if let preferredPeer, peers.items[preferredPeer] != nil { return preferredPeer }
-    return sortedPeers.first { peers.items[$0]?.Online != false } ?? sortedPeers.first
+    let ids = sortedPeers
+    return ids.first { peers.items[$0]?.Online != false } ?? ids.first
   }
   var sortedPeers: [String] {
     peers.items.keys.sorted { a, b in
@@ -187,8 +277,13 @@ struct TerminalProxy {
     }
   }
   var outboundGroups: [String] {
-    let groups = proxies.keys.filter { $0 != "GLOBAL" && proxies[$0]?.all != nil }.sorted()
-    let selected = proxies["GLOBAL"]?.now
+    let groups = proxies.compactMap { name, node in
+      name != "GLOBAL" && node.all != nil && node.hidden != true ? name : nil
+    }.sorted()
+    // Mihomo's GLOBAL.now is independent of Rule mode.
+    let selected = isMihomo == true
+      ? proxies["GLOBAL"]?.all?.first { proxies[$0]?.type.lowercased() == "selector" && proxies[$0]?.hidden != true }
+      : proxies["GLOBAL"]?.now
     let first = selected.flatMap { groups.contains($0) ? $0 : nil }
       ?? groups.first { proxies[$0]?.type.lowercased() == "selector" && !$0.localizedCaseInsensitiveContains("ipv6") }
     guard let first else { return groups }
@@ -203,17 +298,17 @@ struct TerminalProxy {
     default: break
     }
     let groups = outboundGroups
-    guard let first = groups.first else { return [selected].compactMap { $0 } }
+    guard let first = groups.first else { return isMihomo == true ? [] : [selected].compactMap { $0 } }
     let rest = groups.dropFirst()
     let secondary = rest.first { $0.caseInsensitiveCompare("IPv6") == .orderedSame }
       ?? rest.first { $0.localizedCaseInsensitiveContains("ipv6") }
       ?? rest.first { proxies[$0]?.type.lowercased() == "selector" }
     return [first, secondary].compactMap { $0 }
   }
-  var hideIdle: Bool { UserDefaults.standard.bool(forKey: "hideIdle") }
   var terminalProxy: TerminalProxy? {
-    TerminalProxy.discover(
-      override: UserDefaults.standard.integer(forKey: "httpProxyPort"), config: config,
+    guard controller.isLocal else { return nil }
+    return TerminalProxy.discover(
+      override: defaults.integer(forKey: "httpProxyPort"), config: config,
       system: CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:])
   }
   private(set) var apiStatus = localized("Connecting…"), peerStatus = localized("Awaiting sample"),
@@ -224,25 +319,47 @@ struct TerminalProxy {
     proxyJob: Task<Void, Never>?
   private var peerJob: Task<Void, Never>?, probeJob: Task<Void, Never>?,
     actionJob: Task<Void, Never>?
-  let session: URLSession
-  init(key: String? = nil, configuration: URLSessionConfiguration = .ephemeral,
+  private let session: URLSession
+  init(defaults: UserDefaults = .standard, keys: ControllerKeys = AccessKey(),
+       configuration: URLSessionConfiguration = .ephemeral,
        locateTailscale: @escaping () -> URL? = TailCommand.locate) {
     self.locateTailscale = locateTailscale
-    self.key = key ?? AccessKey.read()
-    if port == 0 { port = 9090 }
-    let config = configuration
-    config.timeoutIntervalForRequest = 8
-    config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]
-    session = URLSession(configuration: config)
-    UserDefaults.standard.register(defaults: ["autoDetectTailscale": true])
+    self.defaults = defaults
+    self.keys = keys
+    controller = ControllerAddress.load(defaults)
+    configuration.timeoutIntervalForRequest = 8
+    configuration.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0]
+    configuration.urlCache = nil
+    configuration.httpShouldSetCookies = false
+    configuration.urlCredentialStorage = nil
+    session = URLSession(configuration: configuration)
+    defaults.register(defaults: ["autoDetectTailscale": true, "keepClosed": true,
+      "hoverFreeze": true, "mergeApps": true, "dimIdle": true])
+    readKey()
   }
-  private func request(_ parts: [String], ws: Bool = false, query: [URLQueryItem] = []) throws
-    -> URLRequest
-  {
-    var url = URLComponents()
-    url.scheme = ws ? "ws" : "http"
-    url.host = "127.0.0.1"
-    url.port = port
+  private func readKey() {
+    do { key = try keys.read(controller.account(in: defaults)) }
+    catch { apiStatus = error.localizedDescription }
+  }
+  func save(_ address: ControllerAddress, secret: String) throws {
+    guard address != controller || secret != key else { return }
+    let account = address.account(in: defaults)
+    let value: String
+    if secret.isEmpty && (address != controller || key == nil) {
+      value = try keys.read(account)
+    } else {
+      try keys.save(secret, for: account)
+      value = secret
+    }
+    defaults.set(address.origin, forKey: "controllerAddress")
+    controller = address
+    key = value
+    start()
+  }
+  func request(_ parts: [String], ws: Bool = false, query: [URLQueryItem] = []) throws -> URLRequest {
+    guard let key else { throw Failure(apiStatus) }
+    var url = URLComponents(string: controller.origin)!
+    if ws { url.scheme = url.scheme == "https" ? "wss" : "ws" }
     var allowed = CharacterSet.urlPathAllowed
     allowed.remove(charactersIn: "/%?#")
     url.percentEncodedPath =
@@ -261,13 +378,15 @@ struct TerminalProxy {
   )
     async throws -> Data
   {
+    try Task.checkCancellation()
     var req = try request(parts, query: query)
     req.httpMethod = method
     if let json {
       req.httpBody = try JSONEncoder().encode(json)
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     }
-    let (data, response) = try await session.data(for: req)
+    let (data, response) = try await session.data(for: req, delegate: SocketObserver.shared)
+    try Task.checkCancellation()
     try checkControllerResponse(response)
     return data
   }
@@ -275,7 +394,7 @@ struct TerminalProxy {
     guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
     if http.statusCode == 401 {
       throw Failure(
-        key.isEmpty
+        (key ?? "").isEmpty
           ? localized("API secret required (HTTP 401)")
           : localized("API secret rejected (HTTP 401)"))
     }
@@ -283,10 +402,10 @@ struct TerminalProxy {
       throw Failure(localized("Controller returned HTTP %ld", http.statusCode))
     }
   }
-  // sing-box sends one JSON object per line on GET /traffic. Reading the HTTP
+  // Both cores send one JSON object per line on GET /traffic. Reading the HTTP
   // stream directly also preserves the controller's status on authentication errors.
   private func trafficStream(consume: (TrafficMessage) -> Void) async throws {
-    let (bytes, response) = try await session.bytes(for: request(["traffic"]))
+    let (bytes, response) = try await session.bytes(for: request(["traffic"]), delegate: SocketObserver.shared)
     defer { bytes.task.cancel() }
     try checkControllerResponse(response)
     for try await line in bytes.lines where !line.isEmpty {
@@ -300,7 +419,7 @@ struct TerminalProxy {
     consume: (Data) throws -> Void
   ) async throws {
     let socket = session.webSocketTask(with: try request([path], ws: true, query: query))
-    socket.delegate = observer
+    socket.delegate = observer ?? SocketObserver.shared
     socket.maximumMessageSize = 12 * 1024 * 1024
     defer { socket.cancel(with: .goingAway, reason: nil) }
     try await withTaskCancellationHandler(
@@ -319,13 +438,14 @@ struct TerminalProxy {
       }, onCancel: { socket.cancel(with: .goingAway, reason: nil) })
   }
   func start() {
+    guard key != nil else { return }
     trafficJob?.cancel()
-    logJob?.cancel()
     actionJob?.cancel()
     operation = .idle
-    if !open { stopDetails() }
     events = []
-    startLogs()
+    isMihomo = nil
+    logState = localized("Connecting…")
+    syncLogs()
     total = nil
     config = nil
     history = []
@@ -333,6 +453,7 @@ struct TerminalProxy {
     syncPeerSampling()
     actionStatus = ""
     apiStatus = localized("Connecting…")
+    restartDetails()
     onChange(.all)
     trafficJob = Task {
       var backoff: UInt64 = 1
@@ -359,8 +480,9 @@ struct TerminalProxy {
             }
             last = t
             backoff = 1
-            let rate = average.push(
-              Rate(down: frame.down, up: frame.up).scaled(1 / dt), end: t, seconds: dt)
+            // Mihomo reports bytes/s. sing-box sends the interval's byte counts.
+            let sample = Rate(down: frame.down, up: frame.up)
+            let rate = average.push(isMihomo == true ? sample : sample.scaled(1 / dt), end: t, seconds: dt)
             total = rate
             history.removeAll { t - $0.0 > 60 }
             history.append((t, rate))
@@ -372,35 +494,24 @@ struct TerminalProxy {
           reconnecting = true
           total = nil
           history = []
-          let message: String
-          if let failure = error as? Failure {
-            message = failure.message
-          } else if error is DecodingError {
-            message = localized("Invalid Clash API traffic response")
-          } else {
-            message = error.localizedDescription
-          }
-          apiStatus = message
+          apiStatus = controllerError(error)
           onChange(.traffic)
         }
         try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
         backoff = min(30, backoff * 2)
       }
     }
-    if open { startDetails() } else { startRoutePolling() }
   }
   func setOpen(_ value: Bool) {
     guard open != value else { return }
     open = value
-    if value { startDetails() } else {
-      stopDetails()
-      startRoutePolling()
-    }
+    syncLogs()
+    restartDetails()
     syncPeerSampling()
     onChange(.all)
   }
   func syncPeerSampling() {
-    let executable = UserDefaults.standard.bool(forKey: "autoDetectTailscale") ? locateTailscale() : nil
+    let executable = controller.isLocal && defaults.bool(forKey: "autoDetectTailscale") ? locateTailscale() : nil
     let changed = executable != tailscaleURL
     tailscaleURL = executable
     let sample = executable != nil && (open || mergePeers)
@@ -448,24 +559,39 @@ struct TerminalProxy {
       }
     }
   }
-  private func startRoutePolling() {
+  private func startRoutePolling(deferFirst: Bool = false) {
     proxyJob?.cancel()
     proxyJob = Task {
+      let interval: UInt64 = open ? 15_000_000_000 : 60_000_000_000
+      if deferFirst { try? await Task.sleep(nanoseconds: interval) }
       while !Task.isCancelled {
-        if open || UserDefaults.standard.string(forKey: "menuStyle") == "node" { await loadRouting() }
+        if open || defaults.string(forKey: "menuStyle") == "node" { await loadRouting() }
         else { await loadMode() }
-        try? await Task.sleep(nanoseconds: open ? 15_000_000_000 : 60_000_000_000)
+        try? await Task.sleep(nanoseconds: interval)
       }
     }
   }
+  func discardClosedConnections() { flows.removeClosed() }
   func receiveConnections(_ snapshot: Snapshot) {
-    flows.ingest(snapshot.connections ?? [], at: ProcessInfo.processInfo.systemUptime)
+    flows.ingest(snapshot.connections ?? [], at: ProcessInfo.processInfo.systemUptime,
+      keepClosed: defaults.bool(forKey: "keepClosed"))
     detailsStatus = ""
     onChange(.connections)
   }
-  private func startDetails() {
-    stopDetails()
-    startRoutePolling()
+  private func restartDetails() {
+    flowJob?.cancel()
+    flowJob = nil
+    if testing {
+      actionJob?.cancel()
+      operation = .idle
+      actionStatus = ""
+    }
+    cancelProbe()
+    flows = Flows()
+    detailsStatus = localized("Waiting for data")
+    guard key != nil else { return }
+    startRoutePolling(deferFirst: !open && config != nil)
+    guard open else { return }
     flowJob = Task {
       while !Task.isCancelled {
         do {
@@ -482,18 +608,6 @@ struct TerminalProxy {
       }
     }
   }
-  private func stopDetails() {
-    flowJob?.cancel()
-    proxyJob?.cancel()
-    if testing {
-      actionJob?.cancel()
-      operation = .idle
-      actionStatus = ""
-    }
-    cancelProbe()
-    flows = Flows()
-    detailsStatus = localized("Waiting for data")
-  }
   func loadRouting() async {
     async let mode: Void = loadMode()
     do { try await loadProxies() } catch {
@@ -504,6 +618,7 @@ struct TerminalProxy {
     await mode
   }
   private func loadMode() async {
+    guard !Task.isCancelled else { return }
     configRevision += 1
     let revision = configRevision
     let config: ControllerConfig?
@@ -514,6 +629,12 @@ struct TerminalProxy {
       config = nil
     }
     guard !Task.isCancelled, revision == configRevision else { return }
+    // Keep the established log dialect on a transient /configs failure.
+    let mihomo = config?.isMihomo ?? isMihomo ?? false
+    if isMihomo != mihomo {
+      isMihomo = mihomo
+      syncLogs(restart: true)
+    }
     guard self.config != config else { return }
     self.config = config
     onChange(.routes)
@@ -556,8 +677,13 @@ struct TerminalProxy {
       onChange(.peers)
     }
   }
-  private func startLogs() {
+  private func syncLogs(restart: Bool = false) {
+    let listen = trafficJob != nil && isMihomo != nil && (controller.isLocal || open)
+    guard restart || listen != (logJob != nil) else { return }
+    logJob?.cancel()
+    logJob = nil
     logGeneration += 1
+    guard listen, let isMihomo else { return }
     let generation = logGeneration
     logState = localized("Connecting…")
     logJob = Task { [self] in
@@ -572,7 +698,7 @@ struct TerminalProxy {
           }
         }
         do {
-          try await stream("logs", query: [.init(name: "level", value: "warn")], observer: observer)
+          try await stream("logs", query: [.init(name: "level", value: isMihomo ? "warning" : "warn")], observer: observer)
           { data in
             if let event = CoreEvent(try JSONDecoder().decode(LogFrame.self, from: data)) {
               retry = 1
@@ -598,12 +724,12 @@ struct TerminalProxy {
     }
   }
   private func probeIfDue(_ id: String) {
-    guard open, probingPeer != id, let minutes = Double(UserDefaults.standard.string(forKey: "probeCadence") ?? "5"),
+    guard open, probingPeer != id, let minutes = Double(defaults.string(forKey: "probeCadence") ?? "5"),
       Date().timeIntervalSince(probes[id]?.time ?? .distantPast) >= minutes * 60 else { return }
     probe(id)
   }
   func selectPeer(_ id: String) {
-    UserDefaults.standard.set(id, forKey: "preferredPeer")
+    defaults.set(id, forKey: "preferredPeer")
     probeIfDue(id)
     onChange(.peers)
   }
@@ -655,8 +781,7 @@ struct TerminalProxy {
     var seen = Set<String>()
     return candidates.compactMap { candidate in
       let tag = selectedPath(from: candidate, in: proxies).last ?? candidate
-      guard let p = proxies[tag], p.all == nil, !["direct", "block", "reject", "dns"].contains(p.type.lowercased()),
-        seen.insert(tag).inserted else { return nil }
+      guard proxies[tag]?.isProxyLeaf == true, seen.insert(tag).inserted else { return nil }
       return tag
     }
   }
@@ -701,9 +826,13 @@ struct TerminalProxy {
   }
   func refreshPanel() {
     guard open, !busy else { return }
+    if key == nil {
+      readKey()
+      guard key != nil else { onChange(.all); return }
+    }
     if total == nil { start(); return }
     syncPeerSampling()
-    startDetails()
+    restartDetails()
     if let id = peerID { probe(id) }
     onChange(.all)
   }

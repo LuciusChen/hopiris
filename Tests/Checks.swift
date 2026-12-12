@@ -1,6 +1,12 @@
 import AppKit
 import Foundation
 
+private final class TestKeys: ControllerKeys {
+  var values: [String: String] = [:]
+  func read(_ account: String) throws -> String { values[account] ?? "" }
+  func save(_ value: String, for account: String) throws { values[account] = value.isEmpty ? nil : value }
+}
+
 private final class ControllerFixture: URLProtocol {
   private static var mode = CommandLine.arguments.contains("--global") ? "Global" : CommandLine.arguments.contains("--direct") ? "Direct" : "Rule"
   private static var choice = "Auto"
@@ -26,7 +32,13 @@ private final class ControllerFixture: URLProtocol {
     let fields = (try? JSONDecoder().decode([String: String].self, from: body)) ?? [:]
     var status = 200
     let response: [String: Any]
+    let mihomo = url.host == "127.0.0.1" && url.port == 9091
     switch (request.httpMethod, url.path) {
+    case ("GET", "/configs") where mihomo:
+      response = ["mode": Self.mode.lowercased(), "unified-delay": false, "find-process-mode": "strict", "mixed-port": 7890]
+    case ("PATCH", "/configs") where mihomo && ["rule", "global", "direct"].contains(fields["mode"] ?? ""):
+      Self.mode = fields["mode"]!
+      response = [:]
     case ("GET", "/configs"): response = ["mode": Self.mode, "mode-list": CommandLine.arguments.contains("--global") ? ["Rule", "Global", "Direct"] : ["Rule", "Direct"]]
     case ("GET", "/proxies"):
       var proxies: [String: Any] = [
@@ -39,13 +51,17 @@ private final class ControllerFixture: URLProtocol {
       if CommandLine.arguments.contains("--global") {
         proxies["GLOBAL"] = ["type": "Selector", "all": ["Proxy", "jp"], "now": "jp"]
       }
+      if mihomo {
+        proxies["GLOBAL"] = ["type": "Selector", "all": ["Hidden", "Proxy", "Auto"], "now": "Auto"]
+        proxies["Hidden"] = ["type": "Selector", "all": ["jp"], "now": "jp", "hidden": true]
+      }
       if CommandLine.arguments.contains("--single") { proxies.removeValue(forKey: "IPv6") }
       if CommandLine.arguments.contains("--other-group") {
         proxies.removeValue(forKey: "IPv6")
         proxies["Work"] = ["type": "Selector", "all": ["jp"], "now": "jp"]
       }
       response = ["proxies": proxies]
-    case ("PATCH", "/configs") where ["Rule", "Direct"].contains(fields["mode"] ?? ""):
+    case ("PATCH", "/configs") where !mihomo && ["Rule", "Direct"].contains(fields["mode"] ?? ""):
       Self.mode = fields["mode"]!
       response = [:]
     case ("PUT", "/proxies/Proxy") where fields["name"] == "jp":
@@ -78,6 +94,10 @@ private final class ControllerFixture: URLProtocol {
     throw Failure("Fixture action timed out")
   }
   @MainActor static func main() async throws {
+    let domain = "HopirisChecks." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let keys = TestKeys()
     if CommandLine.arguments.contains("--layout") {
       _ = NSApplication.shared
       let session = URLSessionConfiguration.ephemeral
@@ -113,16 +133,12 @@ private final class ControllerFixture: URLProtocol {
         try fixture.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
       }
-      let defaults = UserDefaults.standard
-      let previous = ["mergePeers", "autoDetectTailscale", "port", "httpProxyPort", "preferredPeer"].map { ($0, defaults.object(forKey: $0)) }
-      defer { for (key, value) in previous { defaults.set(value, forKey: key) } }
-      defaults.removeObject(forKey: "preferredPeer")
-      defaults.set(true, forKey: "autoDetectTailscale")
-      defaults.set(false, forKey: "mergePeers")
-      let monitor = Monitor(key: "", configuration: session, locateTailscale: {
+      defaults.set(1, forKey: "port")
+      if args.contains("--mihomo") { defaults.set(9091, forKey: "port") }
+      keys.values["127.0.0.1"] = "local-test"
+      let monitor = Monitor(defaults: defaults, keys: keys, configuration: session, locateTailscale: {
         FileManager.default.isExecutableFile(atPath: executable.path) ? executable : nil
       })
-      monitor.port = 1
       monitor.syncPeerSampling()
       await monitor.loadRouting()
       let panel = Panel(monitor)
@@ -256,12 +272,17 @@ private final class ControllerFixture: URLProtocol {
           func visibleSideCount() -> Int {
             (cards.arrangedSubviews.dropFirst().first as? NSStackView)?.arrangedSubviews.count ?? 0
           }
-          monitor.selectMode("Direct")
-          try await waitForAction(monitor)
-          precondition(visibleSideCount() == count - 1)
-          monitor.selectMode("Rule")
-          try await waitForAction(monitor)
-          precondition(visibleSideCount() == count)
+          if args.contains("--mihomo") {
+            precondition(labels(panel.view).contains("Mihomo · " + localized("Rule")))
+            precondition(button(localized("Global"))?.isEnabled == true)
+          }
+          for (key, expectedCount) in [("Direct", count - 1), ("Rule", count)] {
+            let segment = button(localized(key))!
+            precondition(segment.isEnabled)
+            segment.performClick(nil)
+            try await waitForAction(monitor)
+            precondition(monitor.config?.mode?.lowercased() == key.lowercased() && visibleSideCount() == expectedCount)
+          }
         }
         button(localized("Settings"))!.performClick(nil)
         let merge = localized("Include standalone Tailscale (estimate)")
@@ -338,6 +359,38 @@ private final class ControllerFixture: URLProtocol {
           connection.performClick(nil)
           panel.view.layoutSubtreeIfNeeded()
           precondition(table.numberOfRows == 1)
+
+          // Keep ties deterministic, and search beyond the visible prefix while paused.
+          defaults.set(false, forKey: "hoverFreeze")
+          defaults.set(false, forKey: "keepClosed")
+          let burst = (0...125).reversed().map { i in
+            let id = String(format: "test-%03d", i)
+            return Connection(id: id, metadata: .init(host: id, destinationIP: nil, destinationPort: "443", network: "tcp"),
+              chains: flow.chains, download: 1, upload: 2, rule: nil, start: "2026-01-01T00:00:00Z")
+          }
+          monitor.receiveConnections(.init(connections: burst))
+          panel.view.layoutSubtreeIfNeeded()
+          precondition(table.numberOfRows == 120)
+          let first = table.rowView(atRow: 0, makeIfNecessary: true)!
+          precondition(findButton(first) { $0.toolTip?.contains("test-000") == true } != nil)
+          let pause = findButton(panel.view) { $0.toolTip == localized("Pause list") }!
+          pause.performClick(nil)
+          let peak = monitor.flows.rows.capacity
+          monitor.receiveConnections(.init(connections: [flow]))
+          precondition(monitor.flows.rows.capacity < peak)
+          let search = allViews(panel.view).compactMap { $0 as? NSSearchField }.first!
+          search.stringValue = "test-125"
+          panel.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: search))
+          precondition(table.numberOfRows == 1 && monitor.flows.rows.count == 1)
+          search.stringValue = ""
+          panel.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: search))
+          pause.performClick(nil)
+          precondition(table.numberOfRows == 1)
+          pause.performClick(nil)
+          precondition(table.numberOfRows == 1, "Pausing must not resurrect closed connections")
+          pause.performClick(nil)
+          defaults.removeObject(forKey: "keepClosed")
+          defaults.removeObject(forKey: "hoverFreeze")
         }
       }
       let scrollViews = allViews(panel.view).compactMap { $0 as? NSScrollView }
@@ -352,9 +405,25 @@ private final class ControllerFixture: URLProtocol {
       let scroll = scrollViews[0]
       panel.view.layoutSubtreeIfNeeded()
       let save = findButton(panel.view) { $0.title == localized("Save") }!
-      precondition(save.bezelColor != nil && save.keyEquivalent == "s" && !save.isDescendant(of: scroll))
+      precondition(save.keyEquivalent == "s")
+      let fields = allViews(panel.view).compactMap { $0 as? NSTextField }
+      let address = fields.first { $0.isEditable && $0.stringValue == monitor.controller.origin }!
+      let secret = fields.compactMap { $0 as? NSSecureTextField }.first!
+      func edit(_ value: String) {
+        address.stringValue = value
+        address.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: address))
+      }
+      edit("arch.local:9090")
+      precondition(secret.stringValue.isEmpty && monitor.controller.isLocal)
+      secret.stringValue = "arch-test"
+      edit("iphone.local:9090")
+      precondition(secret.stringValue.isEmpty)
+      edit(monitor.controller.origin)
+      precondition(secret.stringValue == "local-test")
+      edit("http://bad:0")
       save.performClick(nil)
-      precondition(allViews(panel.view).contains { ($0 as? NSTextField)?.stringValue == localized("Saved") && !$0.isHiddenOrHasHiddenAncestor })
+      precondition(monitor.controller.isLocal && monitor.key == "local-test")
+      panel.view.layoutSubtreeIfNeeded()
       precondition(scroll.contentView.documentRect.height > scroll.contentView.bounds.height)
       let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -80, wheel2: 0, wheel3: 0)!
       scroll.scrollWheel(with: NSEvent(cgEvent: wheel)!)
@@ -419,6 +488,22 @@ private final class ControllerFixture: URLProtocol {
       panel.resetNavigation()
       panel.refresh()
       precondition(findButton(panel.view) { $0.toolTip == localized("Pause list") } != nil, "A reopened overview must show live connections")
+      let local = monitor.controller
+      findButton(panel.view) { $0.title == localized("Settings") }!.performClick(nil)
+      let inputs = allViews(panel.view).compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+      let endpoint = inputs.first { $0.accessibilityLabel() == localized("Controller address") }!
+      endpoint.stringValue = "[::ffff:127.0.0.1]:1"
+      endpoint.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: endpoint))
+      let password = inputs.compactMap { $0 as? NSSecureTextField }.first!
+      precondition(password.stringValue.isEmpty)
+      password.stringValue = "arch-test"
+      findButton(panel.view) { $0.title == localized("Save") }!.performClick(nil)
+      precondition(!monitor.controller.isLocal && monitor.key == "arch-test" && !monitor.hasTailscale)
+      let restored = Monitor(defaults: defaults, keys: keys, configuration: session)
+      precondition(restored.controller == monitor.controller && restored.key == monitor.key)
+      try monitor.save(local, secret: "")
+      precondition(monitor.controller.isLocal && monitor.key == "local-test")
+      print("Verified single-address settings, persistence and isolated secrets")
       print(
         "Verified hidden scrollbars, wheel scrolling, four tabs, back navigation and node selection at",
         panel.preferredContentSize)
@@ -442,7 +527,64 @@ private final class ControllerFixture: URLProtocol {
     }
     let session = URLSessionConfiguration.ephemeral
     session.protocolClasses = [ControllerFixture.self]
-    let fixture = Monitor(key: "", configuration: session)
+    let remote = ControllerAddress("https://ARCH.example.net/")!
+    precondition(remote.origin == "https://arch.example.net:443" && !remote.isLocal)
+    precondition(ControllerAddress("localhost:9090")!.isLocal && ControllerAddress("[::1]:9090")!.isLocal)
+    precondition(ControllerAddress("[fd00::2]:9090")!.origin == "http://[fd00::2]:9090")
+    precondition(!ControllerAddress("100.64.0.2:9090")!.isLocal)
+    precondition(ControllerAddress("https://arch.example.net:9090") != remote)
+    precondition(ControllerAddress("192.168.1.2:9090")!.origin == "http://192.168.1.2:9090")
+    precondition(controllerError(URLError(.timedOut)) == localized("Timeout"))
+    precondition(controllerError(URLError(.cannotFindHost)) == localized("Host name not found. Check DNS or try the device IP."))
+    precondition(controllerError(URLError(.cannotConnectToHost)) == localized("Can’t reach the Clash API. Check its listening address and port."))
+    precondition(controllerError(URLError(.appTransportSecurityRequiresSecureConnection)) == localized("macOS blocked HTTP for this address. Use HTTPS."))
+    let plist = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
+    let ats = NSDictionary(contentsOf: plist)?["NSAppTransportSecurity"] as? [String: Any]
+    let exceptions = ats?["NSExceptionDomains"] as? [String: [String: Any]]
+    precondition(ats?["NSAllowsArbitraryLoads"] as? Bool != true)
+    precondition(exceptions?["100.64.0.0/10"]?["NSExceptionAllowsInsecureHTTPLoads"] as? Bool == true)
+    for invalid in ["", "0.0.0.0:9090", "http://", "file:///etc", "http://name:key@host", "https://host:",
+                    "host:0", "host:65536", "host:9090/api", "host:9090?token=abc", "host:90#test", "bad host:90"] {
+      precondition(ControllerAddress(invalid) == nil, invalid)
+    }
+    defaults.set(9092, forKey: "port")
+    keys.values = ["127.0.0.1": "local-test"]
+    let legacy = Monitor(defaults: defaults, keys: keys, configuration: session)
+    precondition(legacy.controller.origin == "http://127.0.0.1:9092" && legacy.key == "local-test")
+    defaults.removeObject(forKey: "controllerAddress")
+    let id = UUID().uuidString
+    let previous = [
+      ["id": UUID().uuidString, "endpoint": legacy.controller.origin, "legacyAccount": "127.0.0.1", "proxy": "http://127.0.0.1:7890"],
+      ["id": id, "endpoint": remote.origin],
+    ]
+    defaults.set(try JSONSerialization.data(withJSONObject: previous), forKey: "profiles")
+    defaults.set(id, forKey: "activeProfile")
+    keys.values[id] = "arch-test"
+    let fixture = Monitor(defaults: defaults, keys: keys, configuration: session, locateTailscale: {
+      preconditionFailure("Remote monitoring must not probe the Mac's Tailscale client")
+    })
+    fixture.syncPeerSampling()
+    precondition(!fixture.hasTailscale && !fixture.mergePeers && fixture.terminalProxy == nil)
+    let traffic = try fixture.request(["traffic"])
+    let logs = try fixture.request(["logs"], ws: true, query: [.init(name: "level", value: "warn")])
+    precondition(traffic.url?.absoluteString == "https://arch.example.net:443/traffic")
+    precondition(logs.url?.absoluteString == "wss://arch.example.net:443/logs?level=warn")
+    precondition(logs.value(forHTTPHeaderField: "Authorization") == "Bearer arch-test")
+    precondition(fixture.controller == remote && defaults.integer(forKey: "httpProxyPort") == 7890)
+    precondition(legacy.controller.account(in: defaults) == "127.0.0.1")
+    defaults.removeObject(forKey: "profiles")
+    defaults.removeObject(forKey: "activeProfile")
+    let upgraded = Monitor(defaults: defaults, keys: keys, configuration: session)
+    precondition(upgraded.controller == remote && upgraded.key == "arch-test")
+    defaults.set("http://iphone.local:9090", forKey: "controllerAddress")
+    let mobile = Monitor(defaults: defaults, keys: keys, configuration: session)
+    let source = try decode(Connection.self, #"{"id":"ip","metadata":{"host":"example.net","sourceIP":"192.168.1.40"},"download":1,"upload":0}"#)
+    precondition(source.rowIdentity(mergeApps: true, remote: true).title == "192.168.1.40")
+    precondition(source.rowIdentity(mergeApps: true).title == "example.net")
+    precondition(mobile.key == "" && mobile.controller != remote)
+    let connections = try mobile.request(["connections"], ws: true)
+    precondition(connections.url?.absoluteString == "ws://iphone.local:9090/connections")
+    precondition(connections.value(forHTTPHeaderField: "Authorization") == nil)
     await fixture.loadRouting()
     precondition(fixture.config?.mode == "Rule" && fixture.primaryOutbounds == ["Proxy", "IPv6"])
     var updates = 0
@@ -467,14 +609,26 @@ private final class ControllerFixture: URLProtocol {
     fixture.testExits(group: "Proxy")
     try await waitForAction(fixture)
     precondition(fixture.actionStatus == localized("Latencies updated"))
-    let controller = Monitor(key: "")
+    defaults.set("http://127.0.0.1:9091", forKey: "controllerAddress")
+    let mihomo = Monitor(defaults: defaults, keys: keys, configuration: session, locateTailscale: { nil })
+    await mihomo.loadRouting()
+    precondition(mihomo.coreName == "Mihomo" && mihomo.config?.modes == ["rule", "global", "direct"])
+    precondition(!mihomo.outboundGroups.contains("Hidden"))
+    for (mode, groups) in [("rule", ["Proxy", "IPv6"]), ("global", ["GLOBAL"]), ("direct", [])] {
+      mihomo.selectMode(mode)
+      try await waitForAction(mihomo)
+      precondition(mihomo.config?.mode == mode && mihomo.actionStatus.isEmpty)
+      precondition(mihomo.primaryOutbounds == groups)
+    }
+    let routed = try decode(Connection.self, #"{"id":"r","metadata":{"destinationPort":"443"},"download":0,"upload":0,"rule":"DomainSuffix","rulePayload":"example.net"}"#)
+    precondition(routed.matchedRule == "DomainSuffix · example.net")
+    precondition(CoreEvent(LogFrame(type: "warning", payload: "dial timeout"))?.severity == localized("Warning"))
     let address = URL(string: "http://127.0.0.1:9090/traffic")!
     let unauthorized = HTTPURLResponse(
       url: address, statusCode: 401, httpVersion: nil, headerFields: nil)!
-    for (key, expected) in [
-      ("", "API secret required (HTTP 401)"), ("test-value", "API secret rejected (HTTP 401)"),
+    for (controller, expected) in [
+      (mobile, "API secret required (HTTP 401)"), (fixture, "API secret rejected (HTTP 401)"),
     ] {
-      controller.key = key
       do {
         try controller.checkControllerResponse(unauthorized)
         preconditionFailure("An unauthorized response must not be counted as traffic.")
@@ -482,7 +636,7 @@ private final class ControllerFixture: URLProtocol {
         precondition(failure.message == localized(expected))
       }
     }
-    try controller.checkControllerResponse(
+    try mobile.checkControllerResponse(
       HTTPURLResponse(url: address, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     var avg = WindowRate()
     _ = avg.push(.init(down: 15, up: 0), end: 1, seconds: 1)
@@ -510,11 +664,13 @@ private final class ControllerFixture: URLProtocol {
     precondition(ControllerConfig(mode: "").displayMode == nil)
     let config = try decode(
       ControllerConfig.self, #"{"mode":"Rule","mode-list":["Rule","Direct"],"mixed-port":0}"#)
-    precondition(config.modes == ["Rule", "Direct"])
+    precondition(config.modes == ["Rule", "Direct"] && !config.isMihomo)
+    precondition(ControllerConfig(mode: "rule").modes == nil)
+    let limited = try decode(ControllerConfig.self,
+      #"{"mode":"rule","mode-list":[],"unified-delay":true,"find-process-mode":"off"}"#)
+    precondition(limited.modes == [] && !limited.isMihomo)
     precondition(TerminalProxy.discover(override: 0, config: config, system: [:]) == nil)
-    precondition(
-      TerminalProxy.discover(override: 8011, config: config, system: [:])?.command
-        == "export http_proxy=http://127.0.0.1:8011 https_proxy=http://127.0.0.1:8011")
+    precondition(TerminalProxy.discover(override: 8011, config: config, system: [:])?.port == 8011)
     precondition(
       TerminalProxy.discover(
         override: 0, config: config,
@@ -563,6 +719,17 @@ private final class ControllerFixture: URLProtocol {
     precondition(flows.rows["b"]?.isProxy(in: [:]) == false && flows.rows["b"]?.isProxy(in: out.proxies) == true)
     flows.ingest([], at: 46)
     precondition(flows.rows.isEmpty)
+    let inputs = try decode(Snapshot.self, fixtures).connections!
+    flows.ingest(inputs, at: 47)
+    flows.ingest([inputs[0]], at: 48)
+    flows.removeClosed()
+    precondition(flows.rows.count == 1 && flows.isActive("a"))
+    flows.ingest([], at: 49, keepClosed: false)
+    precondition(flows.rows.isEmpty)
+    flows.ingest(inputs, at: 50, keepClosed: false)
+    precondition(flows.rows["a"]?.rate == Rate())
+    flows.ingest([try decode(Snapshot.self, second).connections![0]], at: 51, keepClosed: false)
+    precondition(flows.rows.count == 1 && flows.rows["a"]?.rate.down == 80)
     var peers = Peers()
     let sample =
       #"{"BackendState":"Running","Peer":{"peer1":{"HostName":"router","RxBytes":100,"TxBytes":30}}}"#

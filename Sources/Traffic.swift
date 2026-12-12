@@ -89,9 +89,15 @@ struct Snapshot: Decodable { let connections: [Connection]? }
 struct Connection: Decodable {
   let id: String, metadata: Metadata, chains: [String]?, download: Int64, upload: Int64
   let rule, start: String?
+  var rulePayload: String? = nil
+  var matchedRule: String? {
+    guard let payload = rulePayload, !payload.isEmpty, payload != rule else { return rule }
+    guard let rule, !rule.isEmpty else { return payload }
+    return rule + " · " + payload
+  }
   struct Metadata: Decodable {
     let host, destinationIP, destinationPort, network: String?
-    var processPath: String? = nil, process: String? = nil
+    var processPath: String? = nil, process: String? = nil, sourceIP: String? = nil
     var processSource: String? {
       [processPath, process].compactMap { $0 }.first { !$0.isEmpty && $0 != "-" }
     }
@@ -100,9 +106,9 @@ struct Connection: Decodable {
       return String(path[..<range.lowerBound]) + ".app"
     }
     func clientName(mergeBundle: Bool) -> String? {
-      if mergeBundle, let path = appBundlePath { return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent }
+      if mergeBundle, let path = appBundlePath { return URL(fileURLWithPath: path, isDirectory: false).deletingPathExtension().lastPathComponent }
       guard let source = processSource else { return nil }
-      if source.hasPrefix("/") { return URL(fileURLWithPath: source).lastPathComponent }
+      if source.hasPrefix("/") { return URL(fileURLWithPath: source, isDirectory: false).lastPathComponent }
       return source
     }
   }
@@ -120,11 +126,13 @@ struct Outbounds: Decodable { let proxies: [String: Outbound] }
 struct Outbound: Decodable, Equatable {
   struct Sample: Decodable, Equatable { let delay: Int }
   let type: String, now: String?, all: [String]?, history: [Sample]?
+  var hidden: Bool? = nil
+  var isAutomatic: Bool { ["urltest", "fallback", "loadbalance"].contains(type.lowercased()) }
   var delay: Int? { (history?.last?.delay).flatMap { $0 > 0 ? $0 : nil } }
   var latency: String? { delay.map { "\($0) ms" } }
   var isProxyLeaf: Bool {
-    let nonProxy = ["", "direct", "block", "reject", "dns", "compatible", "pass", "selector", "urltest", "fallback", "tailscale"]
-    return all == nil && !nonProxy.contains(type.lowercased())
+    let nonProxy = ["", "direct", "block", "reject", "dns", "compatible", "pass", "selector", "rejectdrop", "tailscale"]
+    return all == nil && !isAutomatic && !nonProxy.contains(type.lowercased())
   }
 }
 struct LogFrame: Decodable {
@@ -176,14 +184,24 @@ struct CoreEvent {
 
 struct ControllerConfig: Decodable, Equatable {
   let mode: String?
-  var modes: [String]? = nil
+  static let standardModes = ["rule", "global", "direct"]
+  var declaredModes: [String]? = nil
+  var unifiedDelay: Bool? = nil, findProcessMode: String? = nil
   var port: Int? = nil, mixedPort: Int? = nil, socksPort: Int? = nil
   enum CodingKeys: String, CodingKey {
     case mode
-    case modes = "mode-list"
+    case declaredModes = "mode-list"
+    case unifiedDelay = "unified-delay"
+    case findProcessMode = "find-process-mode"
     case port
     case mixedPort = "mixed-port"
     case socksPort = "socks-port"
+  }
+  // Both cores can return meta=true from /version. Prefer explicit capabilities.
+  var isMihomo: Bool { declaredModes == nil && unifiedDelay != nil && findProcessMode != nil }
+  var modes: [String]? {
+    guard isMihomo, let mode, Self.standardModes.contains(mode.lowercased()) else { return declaredModes }
+    return Self.standardModes
   }
   var displayMode: String? {
     guard let name = mode?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
@@ -257,42 +275,41 @@ struct FlowRow {
   }
   var id: String { connection.id }
   var rate: Rate
-  var seen: Double
+  let seen: Double
   let started: Date, connection: Connection
 }
 struct Flows {
-  private var previous: [String: Totals] = [:], windows: [String: WindowRate] = [:]
-  private var time: Double?
+  private var active: [String: WindowRate] = [:]
   private(set) var rows: [String: FlowRow] = [:]
-  func isActive(_ id: String) -> Bool { previous[id] != nil }
-  mutating func ingest(_ inputs: [Connection], at now: Double) {
-    let dt = time.map { now - $0 } ?? 0
-    var next: [String: Totals] = [:]
+  func isActive(_ id: String) -> Bool { active[id] != nil }
+
+  mutating func ingest(_ inputs: [Connection], at now: Double, keepClosed: Bool = true) {
+    var next: [String: WindowRate] = [:]
+    next.reserveCapacity(inputs.count)
     for c in inputs {
-      next[c.id] = c.totals
-      var r = Rate()
-      if let old = previous[c.id], dt > 0, dt < 10 {
-        r = windows[c.id, default: WindowRate()].push(
-          c.totals.since(old, seconds: dt), end: now, seconds: dt)
+      let old = rows[c.id]
+      var rate = Rate()
+      if var window = active.removeValue(forKey: c.id), let old, now > old.seen, now - old.seen < 10 {
+        let dt = now - old.seen
+        rate = window.push(c.totals.since(old.connection.totals, seconds: dt), end: now, seconds: dt)
+        next[c.id] = window
       } else {
-        windows.removeValue(forKey: c.id)
+        next[c.id] = WindowRate()
       }
-      let started =
-        rows[c.id]?.started ?? c.start.flatMap(timestamp)
-        ?? Date()
-      rows[c.id] = FlowRow(
-        rate: r, seen: now, started: started, connection: c)
+      let started = old?.started ?? c.start.flatMap(timestamp) ?? Date()
+      rows[c.id] = FlowRow(rate: rate, seen: now, started: started, connection: c)
     }
-    for id in Array(rows.keys) where next[id] == nil {
-      windows.removeValue(forKey: id)
-      if now - rows[id]!.seen >= 45 {
-        rows.removeValue(forKey: id)
-      } else {
-        rows[id]?.rate = Rate()
-      }
-    }
-    previous = next
-    time = now
+    // Only IDs left in the previous sample have just closed.
+    for id in active.keys { rows[id]?.rate = Rate() }
+    active = next
+    removeClosed(through: keepClosed ? now - 45 : .infinity)
+  }
+  mutating func removeClosed(through cutoff: Double = .infinity) {
+    guard rows.count > active.count else { return }
+    let expired = rows.compactMap { id, row in row.seen <= cutoff && !isActive(id) ? id : nil }
+    for id in expired { rows.removeValue(forKey: id) }
+    // Removing keys keeps the peak allocation, even with just one long-lived flow.
+    if rows.count < rows.capacity / 4 { rows = rows.compactMapValues { $0 } }
   }
 }
 

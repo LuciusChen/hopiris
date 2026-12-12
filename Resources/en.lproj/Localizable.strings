@@ -10,11 +10,11 @@
 "Controller returned HTTP %ld" = "Controller returned HTTP %ld";
 "Could not save to Keychain." = "Could not save to Keychain.";
 "Disconnected" = "Disconnected";
+"Estimated %@ and Tailscale traffic" = "Estimated %@ and Tailscale traffic";
 "Enter a port from 1 to 65535." = "Enter a port from 1 to 65535.";
-"Estimated sing-box and Tailscale traffic" = "Estimated sing-box and Tailscale traffic";
 "Include standalone Tailscale (estimate)" = "Include standalone Tailscale (estimate)";
 "Invalid controller address" = "Invalid controller address";
-"Local Clash API port" = "Local Clash API port";
+"Controller address" = "Controller address";
 "No connections" = "No connections";
 "Peers counted separately" = "Peers counted separately";
 "Sampling…" = "Sampling…";
@@ -26,8 +26,8 @@
 "Testing URL latency…" = "Testing URL latency…";
 "Unknown destination" = "Unknown destination";
 "Waiting for data" = "Waiting for data";
-"sing-box traffic" = "sing-box traffic";
-"sing-box traffic · 3 s average" = "sing-box traffic · 3 s average";
+"%@ traffic" = "%@ traffic";
+"%@ traffic · 3 s average" = "%@ traffic · 3 s average";
 "Rule" = "Rule";
 "Global" = "Global";
 "Direct" = "Direct";
@@ -41,7 +41,7 @@
 "Core log stream unavailable" = "Core log stream unavailable";
 "Destination" = "Destination";
 "Enter the HTTP or mixed inbound port to copy the command." = "Enter the HTTP or mixed inbound port to copy the command.";
-"Retains up to 100 recent sing-box warnings and errors." = "Retains up to 100 recent sing-box warnings and errors.";
+"Retains up to 100 recent warnings and errors." = "Retains up to 100 recent warnings and errors.";
 "Alerts" = "Alerts";
 "Latencies updated" = "Latencies updated";
 "Local HTTP proxy port" = "Local HTTP proxy port";
@@ -55,7 +55,7 @@
 "Outbound path" = "Outbound path";
 "Proxy" = "Proxy";
 "Proxy command copied" = "Proxy command copied";
-"Quit Hopiris; SFM stays connected" = "Quit Hopiris (SFM stays connected)";
+"Quit Hopiris (the proxy keeps running)" = "Quit Hopiris (the proxy keeps running)";
 "Recent connections" = "Recent connections";
 "Refresh" = "Refresh";
 "Refresh panel data and peer probe" = "Refresh panel data and peer probe";
@@ -70,6 +70,9 @@
 "This mode is unavailable in the active profile" = "This mode is unavailable in the active profile";
 "Test nodes in this group" = "Test nodes in this group";
 "Timeout" = "Timeout";
+"Host name not found. Check DNS or try the device IP." = "Host name not found. Check DNS or try the device IP.";
+"Can’t reach the Clash API. Check its listening address and port." = "Can’t reach the Clash API. Check its listening address and port.";
+"macOS blocked HTTP for this address. Use HTTPS." = "macOS blocked HTTP for this address. Use HTTPS.";
 "Reset" = "Reset";
 "Refused" = "Refused";
 "Probing…" = "Probing…";
@@ -90,7 +93,6 @@
 "No matching nodes" = "No matching nodes";
 "This Mac" = "This Mac";
 "Show peer in overview" = "Show peer in overview";
-"Online" = "Online";
 "Offline" = "Offline";
 "Copy" = "Copy";
 "Copied" = "Copied";
@@ -99,7 +101,6 @@
 "Light" = "Light";
 "Dark" = "Dark";
 "Accent" = "Accent";
-"Blue" = "Blue";
 "Emerald" = "Emerald";
 "Peach" = "Peach";
 "Indigo" = "Indigo";
@@ -138,3 +139,4 @@
 "Last probe %@" = "Last probe %@";
 "Subnet" = "Subnet";
 "Sign in to Tailscale" = "Sign in to Tailscale";
+"Could not read Keychain." = "Could not read Keychain.";

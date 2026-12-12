@@ -474,11 +474,12 @@ private final class NodeRow: NSTableRowView {
 }
 
 extension Connection {
-  func rowIdentity(mergeApps: Bool) -> (title: String, subtitle: String, symbol: String) {
+  func rowIdentity(mergeApps: Bool, remote: Bool = false) -> (title: String, subtitle: String, symbol: String) {
     let destination = host
     if let client = metadata.clientName(mergeBundle: mergeApps) {
       return (client, destination, metadata.appBundlePath == nil ? "terminal" : "app")
     }
+    if remote, let ip = metadata.sourceIP, !ip.isEmpty { return (ip, destination, "network") }
     let dnsName = destination.lowercased()
     let domain = dnsName.last == "." ? dnsName.dropLast() : dnsName[...]
     if domain == "apple-cloudkit.com" || domain.hasSuffix(".apple-cloudkit.com") {
@@ -710,6 +711,18 @@ private let cardInset: CGFloat = 7
     case group(String)
     case peers, settings, groups, connections
     case nodeInfo(String, String)
+
+    static let tabs: [(title: String, page: Page)] = [
+      ("Overview", .home), ("Connections", .connections), ("Nodes", .groups), ("Tailnet", .peers)
+    ]
+    var tabIndex: Int {
+      let root: Page
+      switch self {
+      case .group, .nodeInfo: root = .groups
+      default: root = self
+      }
+      return Self.tabs.firstIndex { $0.page == root } ?? 0
+    }
   }
   private let monitor: Monitor
   private let width: CGFloat = 404
@@ -743,9 +756,10 @@ private let cardInset: CGFloat = 7
   private let search = NSSearchField(), pause = FlatButton("", symbol: "pause", help: localized("Pause list"))
   private let appFilter = FlatButton("", symbol: "line.3.horizontal.decrease.circle", help: localized("Filter by app"))
   private var showOffline = false
-  private var frozen: [Entry]?, expanded: Entry?, appName: String?, query = ""
+  private var frozen: (flows: [String: FlowRow], events: [CoreEvent])?
+  private var expanded: Entry?, appName: String?, query = ""
   private var footer: NSView!, top: NSView!
-  private let defaults = UserDefaults.standard
+  private var defaults: UserDefaults { monitor.defaults }
   private let secondaryHeader = line(), secondaryTitle = label("", size: 14, weight: .semibold)
   private let versionLabel = label("", size: 11)
   private let saveButton = NSButton()
@@ -824,7 +838,9 @@ private let cardInset: CGFloat = 7
     modesFallback = label("—", size: 12)
   private var filter = "all"
   private var feedback: String?, feedbackWork: DispatchWorkItem?
-  private var portField: NSTextField?, secretField: NSSecureTextField?, proxyField: NSTextField?
+  private weak var addressField: NSTextField?, secretField: NSSecureTextField?, proxyField: NSTextField?
+  private var secretAddress: ControllerAddress?
+  private let copyButton = FlatButton(localized("Copy proxy env"), symbol: "terminal")
   private let apiState = label("", size: 11)
   init(_ monitor: Monitor) {
     self.monitor = monitor
@@ -854,6 +870,8 @@ private let cardInset: CGFloat = 7
     brand.addArrangedSubview(label("Hopiris", size: 16, weight: .bold))
     brand.addArrangedSubview(line([connection, stateLabel], gap: 4))
     stateLabel.textColor = Ink.muted
+    stateLabel.lineBreakMode = .byTruncatingTail
+    stateLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 140).isActive = true
     top = line([mark, brand, space(), modesFallback, modes])
     fill(top, in: outer)
     fill(tabs, in: outer)
@@ -883,16 +901,15 @@ private let cardInset: CGFloat = 7
     strip.heightAnchor.constraint(equalToConstant: 36).isActive = true
     spark.widthAnchor.constraint(equalToConstant: 74).isActive = true
     spark.heightAnchor.constraint(equalToConstant: 21).isActive = true
-    strip.toolTip = localized("sing-box traffic · 3 s average")
     spark.setAccessibilityLabel(localized("60-second throughput"))
     test.toolTip = localized("Measure outbound URL latency")
     test.run = { [weak self] in self?.monitor.testExits() }
     pause.run = { [weak self] in
       guard let self else { return }
-      self.frozen = self.frozen == nil ? self.entries() : nil
+      self.frozen = self.frozen == nil ? (self.monitor.flows.rows, self.monitor.events) : nil
       self.updateList(resetScroll: false)
     }
-    filters.toolTip = localized("Retains up to 100 recent sing-box warnings and errors.")
+    filters.toolTip = localized("Retains up to 100 recent warnings and errors.")
     appFilter.imagePosition = .imageLeading
     appFilter.lineBreakMode = .byTruncatingTail
     appFilter.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -920,9 +937,7 @@ private let cardInset: CGFloat = 7
     document.setFrameSize(.init(width: width - 28, height: 1))
     fill(scroll, in: outer)
     fill(rule(), in: outer)
-    let copy = FlatButton(localized("Copy proxy env"), symbol: "terminal") { [weak self] in
-      self?.copyProxy()
-    }
+    copyButton.run = { [weak self] in self?.copyProxy() }
     let reload = FlatButton(
       localized("Refresh"), symbol: "arrow.clockwise",
       help: localized("Refresh panel data and peer probe")
@@ -931,9 +946,9 @@ private let cardInset: CGFloat = 7
       self?.navigate(.settings)
     }
     let quit = FlatButton(
-      "", symbol: "power", help: localized("Quit Hopiris; SFM stays connected")
+      "", symbol: "power", help: localized("Quit Hopiris (the proxy keeps running)")
     ) { NSApp.terminate(nil) }
-    footer = line([copy, reload, space(), settings, quit], gap: 2)
+    footer = line([copyButton, reload, space(), settings, quit], gap: 2)
     fill(footer, in: outer)
 
     cardsHeight.isActive = true
@@ -970,16 +985,7 @@ private let cardInset: CGFloat = 7
   }
   private func navigate(_ page: Page, tab: Bool = false) {
     guard page != currentPage else { return }
-    func column(_ page: Page) -> Int {
-      switch page {
-      case .home: return 0
-      case .connections: return 1
-      case .groups, .group, .nodeInfo: return 2
-      case .peers: return 3
-      case .settings: return 4
-      }
-    }
-    let forward = tab ? column(page) > column(currentPage) : page != .home
+    let forward = tab ? page.tabIndex > currentPage.tabIndex : page != .home
     if tab || page == .home { trail = [.home] }
     if page != .home { trail.append(page) }
     switchPage(offset: forward ? 64 : -64)
@@ -1120,16 +1126,11 @@ private let cardInset: CGFloat = 7
     }
   }
   private func updateTabs() {
-    let activeTab: String
-    switch currentPage {
-    case .connections: activeTab = "connections"
-    case .group, .groups: activeTab = "nodes"
-    case .peers: activeTab = "peers"
-    default: activeTab = "home"
+    let pages = Page.tabs.filter { $0.page != .peers || monitor.hasTailscale }
+    let active = Page.tabs[currentPage.tabIndex].title
+    tabs.update(pages.map { ($0.title, localized($0.title)) }, selected: active) { [weak self] key in
+      if let tab = pages.first(where: { $0.title == key }) { self?.navigate(tab.page, tab: true) }
     }
-    var items = [("home", localized("Overview")), ("connections", localized("Connections")), ("nodes", localized("Nodes"))]
-    if monitor.hasTailscale { items.append(("peers", "Tailnet")) }
-    tabs.update(items, selected: activeTab) { [weak self] in self?.changeTab($0) }
   }
   private func addSearch(_ key: String) {
     search.isHidden = false
@@ -1147,6 +1148,16 @@ private let cardInset: CGFloat = 7
     return goBack()
   }
   func controlTextDidChange(_ obj: Notification) {
+    if let field = obj.object as? NSTextField, field === addressField {
+      let next = ControllerAddress(field.stringValue)
+      if next != secretAddress {
+        secretAddress = next
+        secretField?.stringValue = next == monitor.controller ? monitor.key ?? "" : ""
+        secretField?.isEnabled = next != nil
+        proxyField?.isEnabled = next?.isLocal == true
+      }
+      return
+    }
     guard obj.object as? NSSearchField === search else { return }
     updateSearch()
   }
@@ -1221,16 +1232,6 @@ private let cardInset: CGFloat = 7
     default: view.appearance = nil
     }
   }
-  private func changeTab(_ key: String) {
-    let target: Page
-    switch key {
-    case "connections": target = .connections
-    case "nodes": target = .groups
-    case "peers": target = .peers
-    default: target = .home
-    }
-    navigate(target, tab: true)
-  }
   func refresh(_ change: Monitor.Change = .all) {
     guard isViewLoaded else { return }
     if change == .all {
@@ -1240,9 +1241,10 @@ private let cardInset: CGFloat = 7
         if previous != currentPage { buildPage() }
       }
       updateTabs()
+      copyButton.isEnabled = monitor.controller.isLocal
       peerOptions.isHidden = !monitor.hasTailscale
     }
-    if change == .connections && currentPage != .home && currentPage != .connections { return }
+    if change == .connections && (frozen != nil || (currentPage != .home && currentPage != .connections)) { return }
     if change == .all || change == .traffic {
       if currentPage == .home {
         formatRate(monitor.total?.down, arrow: "↓", tint: Ink.green, field: down)
@@ -1273,7 +1275,9 @@ private let cardInset: CGFloat = 7
     case .peers where peers: refreshChoices()
     default: break
     }
-    stateLabel.stringValue = monitor.config?.displayMode ?? monitor.apiStatus
+    let mode = monitor.config?.displayMode ?? monitor.apiStatus
+    let source = monitor.isMihomo == true ? "Mihomo" : monitor.controller.isLocal ? "" : monitor.controller.host
+    stateLabel.stringValue = source.isEmpty ? mode : source + " · " + mode
     let message =
       feedback
       ?? (!monitor.actionStatus.isEmpty
@@ -1288,7 +1292,9 @@ private let cardInset: CGFloat = 7
   private func updateModes() {
     let config = monitor.config
     let available = config?.modes ?? []
-    let canonical = ["rule", "global", "direct"]
+    let canonical = ControllerConfig.standardModes
+    strip.toolTip = localized("%@ traffic · 3 s average", monitor.coreName)
+    stateLabel.toolTip = monitor.controller.origin
     let names =
       available.isEmpty
       ? []
@@ -1325,7 +1331,7 @@ private let cardInset: CGFloat = 7
     let p = monitor.proxies[leaf]
     let type = monitor.proxies[tag]?.type.lowercased()
     let method: String
-    if type == "urltest" {
+    if monitor.proxies[tag]?.isAutomatic == true {
       method = localized("Automatic")
     } else if path.count > 1 {
       method = path.first ?? ""
@@ -1373,7 +1379,7 @@ private let cardInset: CGFloat = 7
     let primary = groups.first
     let path = primary.map { [$0] + selectedPath(from: $0, in: monitor.proxies) } ?? []
     let leaf = path.last, latency = leaf.flatMap { monitor.proxies[$0]?.delay }
-    let auto = path.contains { monitor.proxies[$0]?.type.lowercased() == "urltest" }
+    let auto = path.contains { monitor.proxies[$0]?.isAutomatic == true }
     let direct = mode == "direct"
     let caption = direct ? "DIRECT" : mode == "global" ? "GLOBAL" : auto ? "AUTO" : primary != nil ? "MANUAL" : "Clash API"
     hero.tone = direct ? nil : primary == nil ? Ink.warning : mode == "global" ? Ink.purple : Ink.accent
@@ -1387,7 +1393,7 @@ private let cardInset: CGFloat = 7
     hero.bar.isHidden = direct || latency == nil
     if hero.style == .wide {
       hero.detail.stringValue = direct ? localized("Direct routing") : pathText
-      let interface = direct ? primaryInterfaceName() : nil
+      let interface = direct && monitor.controller.isLocal ? primaryInterfaceName() : nil
       hero.metric.stringValue = direct ? interface ?? "" : latency.map(String.init) ?? "—"
       if !direct, let latency {
         let value = NSMutableAttributedString(string: String(latency), attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 20, weight: .bold)])
@@ -1411,7 +1417,7 @@ private let cardInset: CGFloat = 7
       secondary.caption.stringValue = group
       secondary.name.stringValue = name
       secondary.route.stringValue = node?.latency ?? ""
-      let automatic = path.contains { monitor.proxies[$0]?.type.lowercased() == "urltest" }
+      let automatic = path.contains { monitor.proxies[$0]?.isAutomatic == true }
       let method = automatic ? localized("Automatic") : monitor.proxies[group]?.type.lowercased() == "selector" ? localized("Manual") : monitor.proxies[group]?.type
       secondary.detail.stringValue = [node?.latency, method].compactMap { $0 }.joined(separator: "  ·  ")
       secondary.bar.color = Ink.green
@@ -1457,8 +1463,8 @@ private let cardInset: CGFloat = 7
       switch self {
       case .flow(let flow):
         let c = flow.connection, chain = c.chains ?? []
-        return [(localized("Destination"), c.target), (localized("Client"), c.metadata.processSource ?? "—"),
-          (localized("Matched rule"), c.rule ?? "—"), (localized("Outbound path"), chain.reversed().joined(separator: " → ")),
+        return [(localized("Destination"), c.target), (localized("Client"), c.metadata.processSource ?? c.metadata.sourceIP ?? "—"),
+          (localized("Matched rule"), c.matchedRule ?? "—"), (localized("Outbound path"), chain.reversed().joined(separator: " → ")),
           (localized("Transport"), c.metadata.network?.uppercased() ?? "—"), (localized("Time"), flow.started.formatted())]
       case .log(let e):
         return [(localized("Time"), e.time.formatted()), (localized("Destination"), e.destination ?? ""),
@@ -1478,19 +1484,14 @@ private let cardInset: CGFloat = 7
       }
     }
   }
-  private func entries(includeFlows: Bool = true) -> [Entry] {
-    var result = monitor.events.map(Entry.log)
-    if includeFlows { result.append(contentsOf: monitor.flows.rows.values.lazy.map(Entry.flow)) }
-    result.sort { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
-    return result
+  private var listFlows: [String: FlowRow] { frozen?.flows ?? monitor.flows.rows }
+  private var mergeApps: Bool { defaults.bool(forKey: "mergeApps") }
+  private func clientName(_ c: Connection, merge: Bool) -> String? {
+    c.metadata.clientName(mergeBundle: merge) ?? (monitor.controller.isLocal ? nil : c.metadata.sourceIP)
   }
-  private var mergeApps: Bool { defaults.object(forKey: "mergeApps") as? Bool ?? true }
   private func chooseApp() {
-    let mergeApps = self.mergeApps
-    let clients = Set((frozen ?? entries()).compactMap { entry -> String? in
-      guard case .flow(let r) = entry else { return nil }
-      return r.connection.metadata.clientName(mergeBundle: mergeApps)
-    }).sorted()
+    let merge = mergeApps
+    let clients = Set(listFlows.values.compactMap { clientName($0.connection, merge: merge) }).sorted()
     let menu = NSMenu()
     for name in [nil] + clients.map(Optional.some) {
       let item = NSMenuItem(title: name ?? localized("All apps"), action: #selector(setApp(_:)), keyEquivalent: "")
@@ -1569,10 +1570,10 @@ private let cardInset: CGFloat = 7
     case .flow(let flow):
       let c = flow.connection
       let chain = c.chains ?? []
-      let identity = c.rowIdentity(mergeApps: self.mergeApps)
+      let identity = c.rowIdentity(mergeApps: self.mergeApps, remote: !monitor.controller.isLocal)
       row.show(identity.title, subtitle: identity.subtitle, outbound: chain.first ?? "—",
         speed: currentPage == .connections ? speed(flow.rate.down + flow.rate.up) : "",
-        bundle: c.metadata.appBundlePath, fallback: identity.symbol,
+        bundle: monitor.controller.isLocal ? c.metadata.appBundlePath : nil, fallback: identity.symbol,
         help: [c.metadata.processSource, c.target, chain.first].compactMap { $0 }.joined(separator: " · "), action: select)
       row.alphaValue = frozen == nil && !monitor.flows.isActive(flow.id) ? 0.65 : 1
     case .log(let e):
@@ -1584,8 +1585,8 @@ private let cardInset: CGFloat = 7
   }
   private func refreshRecent() {
     let trackingLog = monitor.logState.isEmpty
-    let count = frozen?.filter { if case .log = $0 { return true }; return false }.count ?? monitor.events.count
-    let badge = localized("Alerts") + " " + (trackingLog || count > 0 ? String(count) : "—")
+    let events = frozen?.events ?? monitor.events
+    let badge = localized("Alerts") + " " + (trackingLog || !events.isEmpty ? String(events.count) : "—")
     filters.update([("all", localized("All")), ("proxy", localized("Proxy")), ("errors", badge)], selected: filter) {
       [weak self] f in
       guard let self, self.filter != f else { return }
@@ -1603,29 +1604,42 @@ private let cardInset: CGFloat = 7
     let hovering = !listed.isEmpty && (recentList.window.map {
       recentList.visibleRect.intersection(recentList.bounds).contains(recentList.convert($0.mouseLocationOutsideOfEventStream, from: nil))
     } ?? false)
-    let freezeHover = defaults.object(forKey: "hoverFreeze") as? Bool ?? true
-    if displayedFilter == filter, hovering, freezeHover { return }
+    if displayedFilter == filter, hovering, defaults.bool(forKey: "hoverFreeze") { return }
     displayedFilter = filter
     let cap = currentPage == .home ? overviewRowLimit : 120
-    let onlyActive = frozen == nil && defaults.object(forKey: "keepClosed") as? Bool == false
-    let mergeApps = self.mergeApps
+    let merge = mergeApps, selectedApp = currentPage == .connections ? appName : nil
     func matches(_ entry: Entry) -> Bool {
       switch entry {
       case .log(let e):
-        return filter != "proxy" && (currentPage == .home || appName == nil)
+        return filter != "proxy" && selectedApp == nil
           && (query.isEmpty || e.text.localizedCaseInsensitiveContains(query))
       case .flow(let r):
-        if onlyActive && !monitor.flows.isActive(r.id) { return false }
-        if filter == "errors" || (filter == "proxy" && !r.isProxy(in: monitor.proxies)) { return false }
-        if query.isEmpty && (currentPage == .home || appName == nil) { return true }
-        let c = r.connection, client = c.metadata.clientName(mergeBundle: mergeApps)
-        if currentPage == .connections, let appName, client != appName { return false }
-        return query.isEmpty || ([c.target, client ?? "", c.rule ?? ""] + (c.chains ?? [])).contains { $0.localizedCaseInsensitiveContains(query) }
+        if filter == "proxy" && !r.isProxy(in: monitor.proxies) { return false }
+        if query.isEmpty && selectedApp == nil { return true }
+        let c = r.connection, client = clientName(c, merge: merge)
+        if let selectedApp, client != selectedApp { return false }
+        return query.isEmpty || ([c.target, client ?? "", c.matchedRule ?? ""] + (c.chains ?? [])).contains { $0.localizedCaseInsensitiveContains(query) }
       }
     }
-    let candidates = frozen ?? entries(includeFlows: filter != "errors")
-    var result = Array(candidates.lazy.filter(matches).prefix(cap))
+    // Keep only the newest matches. A snapshot can contain thousands of short-lived flows.
+    var result: [Entry] = []
+    func consider(_ entry: Entry) {
+      func newer(than other: Entry) -> Bool {
+        entry.date == other.date ? entry.id < other.id : entry.date > other.date
+      }
+      if result.count == cap && !newer(than: result[cap - 1]) { return }
+      guard matches(entry) else { return }
+      if result.count == cap { result.removeLast() }
+      result.insert(entry, at: result.firstIndex(where: newer) ?? result.endIndex)
+    }
+    for event in events { consider(.log(event)) }
+    let flows = listFlows
+    if filter != "errors" {
+      for flow in flows.values { consider(.flow(flow)) }
+    }
+    if case .flow(let row) = expanded, flows[row.id] == nil { expanded = nil }
     if let expanded, !result.contains(where: { $0.id == expanded.id }) {
+      if result.count == cap { result.removeLast() }
       result.insert(expanded, at: 0)
     }
     let nextDetail = expanded.flatMap { entry in result.firstIndex { $0.id == entry.id }.map { $0 + 1 } }
@@ -1773,11 +1787,39 @@ private let cardInset: CGFloat = 7
     if pb.setString(value, forType: .string) { tell(localized("Copied")) }
   }
   private func buildSettings() {
+    let api = column(6)
+    apiState.textColor = Ink.muted
+    apiState.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    fill(line([heading("Clash API"), space(), apiState]), in: api)
+    let address = NSTextField(string: monitor.controller.origin)
+    address.delegate = self
+    address.placeholderString = "127.0.0.1:9090"
+    address.setAccessibilityLabel(localized("Controller address"))
+    address.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    fill(address, in: api)
+    let secret = NSSecureTextField(string: monitor.key ?? "")
+    let http = defaults.integer(forKey: "httpProxyPort")
+    let proxy = NSTextField(string: http == 0 ? "" : String(http))
+    proxy.placeholderString = localized("Automatic")
+    proxy.isEnabled = monitor.controller.isLocal
+    addressField = address
+    secretAddress = monitor.controller
+    secretField = secret
+    proxyField = proxy
+    for (title, field) in [(localized("API secret (Keychain)"), secret), (localized("Local HTTP proxy port"), proxy)] {
+      let f = label(title)
+      f.widthAnchor.constraint(equalToConstant: 145).isActive = true
+      field.setAccessibilityLabel(title)
+      field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      fill(line([f, field]), in: api)
+    }
+    fill(boxed(api), in: body)
+
     let appearance = column(7)
-    func checkbox(_ key: String, _ title: String, default initial: Bool, in stack: NSStackView) {
+    func checkbox(_ key: String, _ title: String, in stack: NSStackView) {
       let box = NSButton(checkboxWithTitle: localized(title), target: self, action: #selector(togglePreference(_:)))
       box.identifier = .init(key)
-      box.state = (defaults.object(forKey: key) as? Bool ?? initial) ? .on : .off
+      box.state = defaults.bool(forKey: key) ? .on : .off
       stack.addArrangedSubview(box)
     }
     func choices(_ title: String, _ key: String, _ items: [(String, String)], in stack: NSStackView) {
@@ -1794,42 +1836,22 @@ private let cardInset: CGFloat = 7
     for (key, title) in [("dimIdle", "Dim idle speeds"), ("hoverFreeze", "Freeze list on hover"),
       ("keepClosed", "Keep closed connections for 45 s"), ("mergeApps", "Group processes by app"),
       ("hideIdle", "Only show the icon when idle")] {
-      checkbox(key, title, default: key != "hideIdle", in: options)
+      checkbox(key, title, in: options)
     }
     let login = NSButton(checkboxWithTitle: localized("Launch at login"), target: self, action: #selector(toggleLogin(_:)))
     let loginState = SMAppService.mainApp.status
     login.state = loginState == .enabled ? .on : loginState == .requiresApproval ? .mixed : .off
     options.addArrangedSubview(login)
     fill(boxed(options), in: body)
+    guard monitor.controller.isLocal else { return }
     let tailSettings = column(6)
-    checkbox("autoDetectTailscale", "Automatically detect Tailscale", default: true, in: tailSettings)
+    checkbox("autoDetectTailscale", "Automatically detect Tailscale", in: tailSettings)
     clear(peerOptions)
     choices("Peer probe", "probeCadence", [("5", "5 min"), ("15", "15 min"), ("manual", "Manual")], in: peerOptions)
-    checkbox("mergePeers", "Include standalone Tailscale (estimate)", default: false, in: peerOptions)
+    checkbox("mergePeers", "Include standalone Tailscale (estimate)", in: peerOptions)
     fill(peerOptions, in: tailSettings)
     peerOptions.isHidden = !monitor.hasTailscale
     fill(boxed(tailSettings), in: body)
-    let api = column(6)
-    api.addArrangedSubview(heading("Clash API"))
-    api.addArrangedSubview(apiState)
-    let port = NSTextField(string: String(monitor.port))
-    let secret = NSSecureTextField(string: monitor.key)
-    let http = UserDefaults.standard.integer(forKey: "httpProxyPort")
-    let proxy = NSTextField(string: http == 0 ? "" : String(http))
-    proxy.placeholderString = localized("Automatic")
-    portField = port
-    secretField = secret
-    proxyField = proxy
-    for (title, field) in [
-      (localized("Local Clash API port"), port), (localized("API secret (Keychain)"), secret),
-      (localized("Local HTTP proxy port"), proxy),
-    ] {
-      let f = label(title)
-      f.widthAnchor.constraint(equalToConstant: 165).isActive = true
-      field.setAccessibilityLabel(title)
-      fill(line([f, field]), in: api)
-    }
-    fill(boxed(api), in: body)
   }
   private func updatePreferenceTrack(_ track: SegmentTrack, items: [(String, String)], key: String) {
     track.update(items.map { ($0.0, localized($0.1)) }, selected: defaults.string(forKey: key) ?? items[0].0) {
@@ -1854,6 +1876,7 @@ private let cardInset: CGFloat = 7
     guard let key = box.identifier?.rawValue else { return }
     defaults.set(box.state == .on, forKey: key)
     if key == "autoDetectTailscale" || key == "mergePeers" { monitor.syncPeerSampling() }
+    if key == "keepClosed" && box.state == .off { monitor.discardClosedConnections() }
     monitor.onChange(.all)
   }
   @objc private func toggleLogin(_ box: NSButton) {
@@ -1866,27 +1889,31 @@ private let cardInset: CGFloat = 7
     if state == .requiresApproval { tell(localized("Allow Hopiris in Login Items")) }
   }
   @objc private func saveSettings() {
-    guard let portField, let secretField, let proxyField else { return }
+    guard let addressField, let secretField, let proxyField else { return }
+    guard let address = ControllerAddress(addressField.stringValue) else {
+      tell(localized("Invalid controller address"))
+      return
+    }
     let input = proxyField.stringValue.trimmingCharacters(in: .whitespaces)
-    guard let port = Int(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)), (1...65535).contains(port),
-      input.isEmpty || (Int(input).map { (1...65535).contains($0) } ?? false)
-    else {
+    if address.isLocal && !input.isEmpty && !(1...65535).contains(Int(input) ?? 0) {
       tell(localized("Enter a port from 1 to 65535."))
       return
     }
-    let secret = secretField.stringValue
-    let changed = port != monitor.port || secret != monitor.key
-    if secret != monitor.key && !AccessKey.save(secret) {
-      tell(localized("Could not save to Keychain."))
+    let changed = monitor.controller != address
+    do {
+      try monitor.save(address, secret: secretAddress == address ? secretField.stringValue : "")
+    } catch {
+      tell(error.localizedDescription)
       return
     }
-    monitor.port = port
-    monitor.key = secret
-    let defaults = UserDefaults.standard
-    defaults.set(port, forKey: "port")
-    defaults.set(Int(input) ?? 0, forKey: "httpProxyPort")
-    if changed { monitor.start() }
-    tell(localized("Saved"))
+    if address.isLocal { defaults.set(Int(input) ?? 0, forKey: "httpProxyPort") }
+    if changed {
+      appName = nil
+      navigate(.home)
+    } else {
+      addressField.stringValue = address.origin
+      tell(localized("Saved"))
+    }
   }
   private func tell(_ text: String) {
     feedbackWork?.cancel()

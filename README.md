@@ -1,6 +1,6 @@
 # Hopiris
 
-A native macOS menu bar companion for sing-box. See which app opened a connection, which outbound handled it, and whether your Tailscale peer is reachable directly or through a DERP relay.
+A native macOS menu bar companion for sing-box with experimental Mihomo support. See which app opened a connection, which outbound handled it, and whether your Tailscale peer is reachable directly or through a DERP relay.
 
 [简体中文](README.zh-CN.md)
 
@@ -22,18 +22,24 @@ cd hopiris
 open build/Hopiris.app
 ```
 
-Start your sing-box client, click the menu bar icon, and open **Settings**. Enter the port and secret of your local Clash API controller. Hopiris defaults to `127.0.0.1:9090` and stores the secret in the macOS login keychain. If you already use a Clash dashboard, use the same local controller. For a configuration example, see the [setup guide](README.zh-CN.md#开始使用).
+In **Settings → Clash API**, enter the controller address and API secret, then click **Save**. The default is `127.0.0.1:9090`. Upgrading keeps the previous local port and secret. See the [local setup example](README.zh-CN.md#开始使用).
+
+To monitor a remote controller, replace the address with a reachable endpoint such as `192.168.1.2:9090`, `[fd00::2]:9090` or `https://box.example.net`. A bare host and port use HTTP. Use a dedicated secret and an encrypted private network or a WebSocket-capable HTTPS endpoint. Keep the controller off the public internet.
+
+Hopiris connects to one address at a time. Secrets are stored in Keychain by scheme, host and port. Changing the address clears the field. Leave it blank when returning to a saved address to reuse that address’s secret. Remote connections can show the source IP when process information is unavailable. The Mac’s Tailscale traffic is excluded, and remote log streaming pauses when the panel closes.
+
+**Mihomo (experimental)** uses the same controller settings. Use the top-level `external-controller` and `secret` values from the Mihomo YAML file. The API port can differ from the proxy port (`mixed-port`). Hopiris recognizes Mihomo from `/configs` and shows **Mihomo** beside the current mode. In Rule mode the overview shows a policy group. Check **Connections** for the outbound used by each request.
 
 If connections show destinations but no app names, check whether sing-box is collecting process information. On macOS, setting `route.find_process` to `true` enables process lookup even without process-based rules. [sing-box route options](https://sing-box.sagernet.org/configuration/route/#find_process)
 
 ## In the menu bar
 
-- **Traffic** shows upload above download, averaged over three seconds. The default counts traffic handled by sing-box. Independent Tailscale peer traffic is shown separately. Enabling the combined estimate marks the menu bar reading with ≈.
+- **Traffic** shows upload above download, averaged over three seconds. The default counts traffic handled by the active controller. Independent Tailscale peer traffic is shown separately. Enabling the combined estimate marks the menu bar reading with ≈.
   Each direction shows `0 K` at zero and `<1 K` for traffic below 1 KB/s. Hover over the icon to see the rate in bytes per second at low speeds.
-- **Outbounds** shows the current mode and the chain from selector to node. Switch modes supported by your controller, pick a node in a manual selector, or test latency. Automatic groups show the node selected by sing-box. A single outbound gets a full-width latency readout. With Tailscale, the peer card can show the route, subnet and a copyable IP. Direct and Global modes collapse the secondary outbound.
+- **Outbounds** shows the current mode and the chain from selector to node. Switch modes supported by your controller, pick a node in a manual selector, or test latency. Automatic groups show the selection reported by the controller. A single outbound gets a full-width latency readout. With Tailscale, the peer card can show the route, subnet and a copyable IP. Direct and Global modes collapse the secondary outbound.
 - **Connections** shows recent destinations, applications when reported by the controller, and matched routing rules. Warnings and errors come from the controller log stream. The Alerts filter counts the latest 100 warning and error entries, including repeated messages.
 - **Tailnet** appears when Hopiris detects a standalone Tailscale client. Turn off automatic detection in Settings to hide it and stop sampling. Probe a peer to see the transport and latency, including the relay region when available.
-- **Copy proxy env** copies shell exports for your local HTTP, mixed, or SOCKS inbound.
+- **Copy proxy env** copies shell exports for your local HTTP, mixed, or SOCKS inbound. This action is disabled for remote controllers.
 
 <img src="Artwork/adaptive-outbounds.png" width="760" alt="Native light and dark overview cards for four configurations: a single outbound, an outbound with Tailscale, two outbounds, and both outbounds with Tailscale. Sample data.">
 
