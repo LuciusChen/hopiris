@@ -5,6 +5,11 @@ struct ProbeResult {
   let time: Date
   let route: String
   let latency: String
+  init(route: String, latency: String, at time: Date) {
+    self.route = route
+    self.latency = latency
+    self.time = time
+  }
   var isDERP: Bool { route.uppercased().hasPrefix("DERP") }
   var displayRoute: String {
     if isDERP { return route }
@@ -324,6 +329,10 @@ struct TailStatus: Decodable {
 }
 struct PeerSample: Decodable {
   let device: PeerInfo, counters: Totals
+  init(device: PeerInfo, counters: Totals) {
+    self.device = device
+    self.counters = counters
+  }
   private enum ByteKeys: String, CodingKey { case RxBytes, TxBytes }
   init(from decoder: Decoder) throws {
     device = try PeerInfo(from: decoder)

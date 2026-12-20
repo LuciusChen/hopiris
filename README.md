@@ -26,11 +26,17 @@ In **Settings → Clash API**, enter the controller address and API secret, then
 
 To monitor a remote controller, replace the address with a reachable endpoint such as `192.168.1.2:9090`, `[fd00::2]:9090` or `https://box.example.net`. A bare host and port use HTTP. Use a dedicated secret and an encrypted private network or a WebSocket-capable HTTPS endpoint. Keep the controller off the public internet.
 
-Hopiris connects to one address at a time. Secrets are stored in Keychain by scheme, host and port. Changing the address clears the field. Leave it blank when returning to a saved address to reuse that address’s secret. Remote connections can show the source IP when process information is unavailable. The Mac’s Tailscale traffic is excluded, and remote log streaming pauses when the panel closes.
+Hopiris connects to one Clash API controller at a time. Secrets are stored in Keychain by scheme, host and port. Changing the address clears the field. Leave it blank when returning to a saved address to reuse that address’s secret. Remote connections can show the source IP when process information is unavailable. The Mac’s Tailscale traffic is excluded, and remote log streaming pauses when the panel closes.
 
 **Mihomo (experimental)** uses the same controller settings. Use the top-level `external-controller` and `secret` values from the Mihomo YAML file. The API port can differ from the proxy port (`mixed-port`). Hopiris recognizes Mihomo from `/configs` and shows **Mihomo** beside the current mode. In Rule mode the overview shows a policy group. Check **Connections** for the outbound used by each request.
 
 If connections show destinations but no app names, check whether sing-box is collecting process information. On macOS, setting `route.find_process` to `true` enables process lookup even without process-based rules. [sing-box route options](https://sing-box.sagernet.org/configuration/route/#find_process)
+
+### Built-in Tailscale endpoint
+
+If sing-box 1.14+ already joins your tailnet through a `tailscale` endpoint, Hopiris can read its peers without a separate Tailscale client or local CLI. Keep the Clash API enabled. Add a [sing-box API service](https://sing-box.sagernet.org/configuration/service/api/) to the same instance’s `services` array with its own port and secret. [Local configuration example](README.zh-CN.md#使用-sing-box-内置的-tailnet)
+
+In **Settings → Tailnet source**, choose **sing-box**, enter the API service address and its `secret`, then click **Save**. Keep the Tailscale `auth_key` in sing-box. If you have multiple Tailscale endpoints, enter the desired `tag`. Hopiris stores this API secret separately in Keychain, subscribes only while the panel is open, and probes from the selected endpoint. Peer traffic is never added to the menu bar total in this mode. The API does not report subnet routes.
 
 ## In the menu bar
 
@@ -38,7 +44,7 @@ If connections show destinations but no app names, check whether sing-box is col
   Each direction shows `0 K` at zero and `<1 K` for traffic below 1 KB/s. Hover over the icon to see the rate in bytes per second at low speeds.
 - **Outbounds** shows the current mode and the chain from selector to node. Switch modes supported by your controller, pick a node in a manual selector, or test latency. Automatic groups show the selection reported by the controller. A single outbound gets a full-width latency readout. With Tailscale, the peer card can show the route, subnet and a copyable IP. Direct and Global modes collapse the secondary outbound.
 - **Connections** shows recent destinations, applications when reported by the controller, and matched routing rules. Warnings and errors come from the controller log stream. The Alerts filter counts the latest 100 warning and error entries, including repeated messages.
-- **Tailnet** appears when Hopiris detects a standalone Tailscale client. Turn off automatic detection in Settings to hide it and stop sampling. Probe a peer to see the transport and latency, including the relay region when available.
+- **Tailnet** uses the standalone Tailscale client by default. Choose **Off** under **Tailnet source** and save to hide it and stop sampling. Probe a peer to see the transport and latency, including the relay region when available.
 - **Copy proxy env** copies shell exports for your local HTTP, mixed, or SOCKS inbound. This action is disabled for remote controllers.
 
 <img src="Artwork/adaptive-outbounds.png" width="760" alt="Native light and dark overview cards for four configurations: a single outbound, an outbound with Tailscale, two outbounds, and both outbounds with Tailscale. Sample data.">

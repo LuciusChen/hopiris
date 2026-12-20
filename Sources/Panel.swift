@@ -735,19 +735,23 @@ private let cardInset: CGFloat = 7
   private let cards = line(gap: 7), side = column(6)
   private lazy var cardsHeight = cards.heightAnchor.constraint(equalToConstant: 86)
   private var heroWidth: NSLayoutConstraint?
-  private let peerOptions = column(6)
+  private var tailSource = "off"
+  private weak var sourceTrack: SegmentTrack?, tailFields: NSStackView?, peerOptions: NSStackView?, mergeOption: NSButton?
+  private weak var tailAddress: NSTextField?, tailSecret: NSSecureTextField?, tailTag: NSTextField?
+  private var tailSecretAddress: ControllerAddress?
   private let stateLabel = label("", size: 10, weight: .medium)
   private let strip = Surface(Ink.tile, 11), choiceList = column(8)
   private lazy var localActions = AddressActions { [weak self] in self?.copyValue($0) }
   private let localName = label("", size: 12.5, weight: .semibold), localAddress = label("", size: 10.5, numeric: true)
   private let localDot = symbol("circle.fill", 6), peerCount = TileBadge()
+  private let localIcon = symbol("laptopcomputer", 19, color: .labelColor)
   private lazy var localStrip: NSView = {
     let identity = column(1)
     identity.addArrangedSubview(line([localName, localDot], gap: 3))
     identity.addArrangedSubview(localAddress)
     localAddress.textColor = Ink.tileText
     let strip = Surface(Ink.tint.withAlphaComponent(0.60), 11)
-    pin(line([symbol("laptopcomputer", 19, color: .labelColor), identity, space(), localActions.view], gap: 8), to: strip, x: 10, y: 7)
+    pin(line([localIcon, identity, space(), localActions.view], gap: 8), to: strip, x: 10, y: 7)
     return strip
   }()
   private let peerHint = label(""), onlineList = column(7), offlineList = column(1)
@@ -841,7 +845,7 @@ private let cardInset: CGFloat = 7
   private weak var addressField: NSTextField?, secretField: NSSecureTextField?, proxyField: NSTextField?
   private var secretAddress: ControllerAddress?
   private let copyButton = FlatButton(localized("Copy proxy env"), symbol: "terminal")
-  private let apiState = label("", size: 11)
+  private let apiState = label("", size: 11), tailState = label("", size: 11)
   init(_ monitor: Monitor) {
     self.monitor = monitor
     super.init(nibName: nil, bundle: nil)
@@ -1155,7 +1159,23 @@ private let cardInset: CGFloat = 7
         secretField?.stringValue = next == monitor.controller ? monitor.key ?? "" : ""
         secretField?.isEnabled = next != nil
         proxyField?.isEnabled = next?.isLocal == true
+        resetTailSettings(next)
+        sizeDocument()
       }
+      return
+    }
+    if let field = obj.object as? NSTextField, field === tailAddress {
+      tailState.stringValue = ""
+      let next = ControllerAddress(field.stringValue)
+      if next != tailSecretAddress {
+        tailSecretAddress = next
+        tailSecret?.stringValue = next == monitor.tailnetAPI?.address ? monitor.tailnetAPI?.secret ?? "" : ""
+        tailSecret?.isEnabled = next != nil
+      }
+      return
+    }
+    if let field = obj.object as? NSTextField, field === tailSecret || field === tailTag {
+      tailState.stringValue = ""
       return
     }
     guard obj.object as? NSSearchField === search else { return }
@@ -1242,7 +1262,7 @@ private let cardInset: CGFloat = 7
       }
       updateTabs()
       copyButton.isEnabled = monitor.controller.isLocal
-      peerOptions.isHidden = !monitor.hasTailscale
+      if currentPage == .settings { updateTailSettings() }
     }
     if change == .connections && (frozen != nil || (currentPage != .home && currentPage != .connections)) { return }
     if change == .all || change == .traffic {
@@ -1273,6 +1293,7 @@ private let cardInset: CGFloat = 7
     case .connections where connections: refreshRecent()
     case .group where routes, .groups where routes: refreshChoices()
     case .peers where peers: refreshChoices()
+    case .settings where peers: updateTailState()
     default: break
     }
     let mode = monitor.config?.displayMode ?? monitor.apiStatus
@@ -1439,7 +1460,7 @@ private let cardInset: CGFloat = 7
     let peerName = peer?.HostName ?? peer?.dnsLabel ?? peer?.TailscaleIPs?.first ?? monitor.peerStatus
     let tall = tail.style == .peer
     let route = peer?.Online == false ? localized("Offline") : result?.displayRoute ?? (sample == nil ? "" : localized("Probe failed"))
-    tail.caption.stringValue = "Tailscale"
+    tail.caption.stringValue = monitor.tailnetAPI == nil ? "Tailscale" : "Tailnet"
     tail.route.stringValue = route
     tail.dim = monitor.peers.backend != "Running" || peer?.Online == false
     let warning = !tail.dim && (result?.isDERP == true || (sample != nil && result == nil))
@@ -1731,7 +1752,10 @@ private let cardInset: CGFloat = 7
   private func refreshPeerList() {
     let peers = monitor.peers, selected = monitor.peerID
     localStrip.isHidden = peers.backend == nil
-    localName.stringValue = peers.local?.HostName ?? peers.local?.dnsLabel ?? localized("This Mac")
+    let identity = monitor.tailnetAPI == nil ? localized("This Mac") : "sing-box"
+    let glyph = monitor.tailnetAPI == nil ? "laptopcomputer" : peers.local?.deviceSymbol ?? "network"
+    localIcon.image = NSImage(systemSymbolName: glyph, accessibilityDescription: nil)
+    localName.stringValue = peers.local?.HostName ?? peers.local?.dnsLabel ?? identity
     let running = peers.backend == "Running"
     switch peers.backend {
     case "Running": localAddress.stringValue = peers.localIP ?? localized("Client running")
@@ -1740,7 +1764,7 @@ private let cardInset: CGFloat = 7
     default: localAddress.stringValue = peers.backend ?? ""
     }
     localDot.contentTintColor = running ? Ink.green : Ink.muted
-    localStrip.toolTip = localized("This Mac") + " · " + (running ? localized("Client running") : localAddress.stringValue)
+    localStrip.toolTip = identity + " · " + (running ? localized("Client running") : localAddress.stringValue)
     localActions.update(ip: peers.localIP, dns: peers.local?.tailDNS)
     let sorted = monitor.sortedPeers
     let online = sorted.filter { peers.items[$0]?.Online != false }, offline = sorted.filter { peers.items[$0]?.Online == false }
@@ -1806,21 +1830,23 @@ private let cardInset: CGFloat = 7
     secretAddress = monitor.controller
     secretField = secret
     proxyField = proxy
-    for (title, field) in [(localized("API secret (Keychain)"), secret), (localized("Local HTTP proxy port"), proxy)] {
+    func input(_ title: String, _ field: NSTextField, in section: NSStackView) {
       let f = label(title)
       f.widthAnchor.constraint(equalToConstant: 145).isActive = true
       field.setAccessibilityLabel(title)
       field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-      fill(line([f, field]), in: api)
+      fill(line([f, field]), in: section)
     }
+    input(localized("API secret (Keychain)"), secret, in: api)
+    input(localized("Local HTTP proxy port"), proxy, in: api)
     fill(boxed(api), in: body)
 
-    let appearance = column(7)
-    func checkbox(_ key: String, _ title: String, in stack: NSStackView) {
+    @discardableResult func checkbox(_ key: String, _ title: String, in stack: NSStackView) -> NSButton {
       let box = NSButton(checkboxWithTitle: localized(title), target: self, action: #selector(togglePreference(_:)))
       box.identifier = .init(key)
       box.state = defaults.bool(forKey: key) ? .on : .off
       stack.addArrangedSubview(box)
+      return box
     }
     func choices(_ title: String, _ key: String, _ items: [(String, String)], in stack: NSStackView) {
       let track = SegmentTrack(equal: true)
@@ -1828,6 +1854,33 @@ private let cardInset: CGFloat = 7
       fill(track, in: stack)
       updatePreferenceTrack(track, items: items, key: key)
     }
+    let section = column(6), fields = column(6), probes = column(6)
+    let source = SegmentTrack(equal: true)
+    sourceTrack = source
+    fill(line([heading(localized("Tailnet source")), space(), tailState]), in: section)
+    fill(source, in: section)
+    let url = NSTextField(), password = NSSecureTextField(), tag = NSTextField()
+    url.placeholderString = "127.0.0.1:9095"
+    url.delegate = self
+    tag.placeholderString = localized("Optional for one endpoint")
+    tag.delegate = self
+    password.delegate = self
+    tailAddress = url
+    tailSecret = password
+    tailTag = tag
+    input("sing-box API", url, in: fields)
+    input(localized("API secret (Keychain)"), password, in: fields)
+    input(localized("Endpoint tag"), tag, in: fields)
+    fill(fields, in: section)
+    tailFields = fields
+    choices("Peer probe", "probeCadence", [("5", "5 min"), ("15", "15 min"), ("manual", "Manual")], in: probes)
+    mergeOption = checkbox("mergePeers", "Include standalone Tailscale (estimate)", in: probes)
+    fill(probes, in: section)
+    peerOptions = probes
+    fill(boxed(section), in: body)
+    resetTailSettings(monitor.controller)
+
+    let appearance = column(7)
     choices("Appearance", "panelAppearance", [("system", "System"), ("light", "Light"), ("dark", "Dark")], in: appearance)
     choices("Accent", "panelAccent", [("system", "System"), ("emerald", "Emerald"), ("peach", "Peach"), ("indigo", "Indigo")], in: appearance)
     choices("Menu bar", "menuStyle", [("dual", "Upload / download"), ("node", "Node and latency"), ("icon", "Icon")], in: appearance)
@@ -1843,15 +1896,42 @@ private let cardInset: CGFloat = 7
     login.state = loginState == .enabled ? .on : loginState == .requiresApproval ? .mixed : .off
     options.addArrangedSubview(login)
     fill(boxed(options), in: body)
-    guard monitor.controller.isLocal else { return }
-    let tailSettings = column(6)
-    checkbox("autoDetectTailscale", "Automatically detect Tailscale", in: tailSettings)
-    clear(peerOptions)
-    choices("Peer probe", "probeCadence", [("5", "5 min"), ("15", "15 min"), ("manual", "Manual")], in: peerOptions)
-    checkbox("mergePeers", "Include standalone Tailscale (estimate)", in: peerOptions)
-    fill(peerOptions, in: tailSettings)
-    peerOptions.isHidden = !monitor.hasTailscale
-    fill(boxed(tailSettings), in: body)
+  }
+  private func resetTailSettings(_ controller: ControllerAddress?) {
+    let api = controller == monitor.controller ? monitor.tailnetAPI : nil
+    tailSource = api != nil ? "api" : controller?.isLocal == true && defaults.bool(forKey: "autoDetectTailscale") ? "auto" : "off"
+    tailAddress?.stringValue = api?.address.origin ?? ""
+    tailSecretAddress = api?.address
+    tailSecret?.stringValue = api?.secret ?? ""
+    tailSecret?.isEnabled = api != nil
+    tailTag?.stringValue = api?.tag ?? ""
+    updateTailSettings()
+  }
+  private func updateTailSettings() {
+    let local = secretAddress?.isLocal == true
+    let items = (local ? [("auto", "Tailscale")] : []) + [("api", "sing-box"), ("off", localized("Off"))]
+    sourceTrack?.update(items, selected: tailSource) { [weak self] source in
+      guard let self else { return }
+      self.tailSource = source
+      self.updateTailSettings()
+      self.sizeDocument()
+    }
+    tailFields?.isHidden = tailSource != "api"
+    let standalone = tailSource == "auto" && monitor.tailnetAPI == nil && monitor.hasTailscale
+    peerOptions?.isHidden = !standalone && tailSource != "api"
+    mergeOption?.isHidden = !standalone
+    updateTailState()
+  }
+  private func updateTailState() {
+    guard tailSource == "api", let api = monitor.tailnetAPI, api.address == tailSecretAddress,
+      api.tag == tailTag?.stringValue, (api.secret ?? "") == tailSecret?.stringValue else {
+      tailState.stringValue = ""
+      return
+    }
+    let running = monitor.peers.backend == "Running"
+    tailState.stringValue = running ? localized("Connected") : monitor.peerStatus
+    tailState.textColor = running ? Ink.muted : Ink.warning
+    tailState.toolTip = tailState.stringValue
   }
   private func updatePreferenceTrack(_ track: SegmentTrack, items: [(String, String)], key: String) {
     track.update(items.map { ($0.0, localized($0.1)) }, selected: defaults.string(forKey: key) ?? items[0].0) {
@@ -1875,7 +1955,7 @@ private let cardInset: CGFloat = 7
   @objc private func togglePreference(_ box: NSButton) {
     guard let key = box.identifier?.rawValue else { return }
     defaults.set(box.state == .on, forKey: key)
-    if key == "autoDetectTailscale" || key == "mergePeers" { monitor.syncPeerSampling() }
+    if key == "mergePeers" { monitor.syncPeerSampling() }
     if key == "keepClosed" && box.state == .off { monitor.discardClosedConnections() }
     monitor.onChange(.all)
   }
@@ -1901,7 +1981,18 @@ private let cardInset: CGFloat = 7
     }
     let changed = monitor.controller != address
     do {
-      try monitor.save(address, secret: secretAddress == address ? secretField.stringValue : "")
+      var api: TailnetAPI?
+      if tailSource == "api" {
+        guard let target = ControllerAddress(tailAddress?.stringValue ?? "") else {
+          tell(localized("Check the sing-box API address"))
+          return
+        }
+        api = TailnetAPI(address: target, tag: tailTag?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+          secret: target == tailSecretAddress ? tailSecret?.stringValue : nil)
+      }
+      try monitor.save(address, secret: secretAddress == address ? secretField.stringValue : "", tailnet: api,
+        detectTailscale: address.isLocal && api == nil ? tailSource == "auto" : nil)
+      resetTailSettings(address)
     } catch {
       tell(error.localizedDescription)
       return

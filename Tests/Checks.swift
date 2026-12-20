@@ -29,6 +29,43 @@ private final class ControllerFixture: URLProtocol {
         body.append(contentsOf: bytes.prefix(n))
       }
     }
+    if url.path.hasPrefix("/daemon.StartedService/") {
+      precondition(request.httpMethod == "POST" && url.port == 9095)
+      precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer tail-test")
+      precondition(request.value(forHTTPHeaderField: "Content-Type") == "application/grpc-web+proto")
+      client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "application/grpc-web+proto"])!, cacheStoragePolicy: .notAllowed)
+      // Short protobuf fields from daemon/started_service.proto. Deliver fragmented frames.
+      func field(_ n: UInt8, _ value: [UInt8]) -> [UInt8] {
+        precondition(value.count < 128)
+        return [n * 8 + 2, UInt8(value.count)] + value
+      }
+      func send(_ bytes: [UInt8]) {
+        client?.urlProtocol(self, didLoad: Data([0, 0, 0]))
+        client?.urlProtocol(self, didLoad: Data([UInt8(bytes.count >> 8), UInt8(bytes.count & 255)] + bytes))
+      }
+      if url.lastPathComponent == "SubscribeTailscaleStatus" {
+        precondition(body == Data(repeating: 0, count: 5))
+        let device = field(1, Array("router".utf8)) + field(4, Array("100.64.0.2".utf8))
+        let peer = device + field(12, Array("node".utf8)) + [40, 1, 72, 123, 80, 11]
+        let offline = field(1, Array("phone".utf8)) + field(12, Array("mobile".utf8))
+        let local = field(1, Array("box".utf8)) + field(4, Array("100.64.0.1".utf8))
+        let state = field(2, Array("Running".utf8))
+        let group = field(8, field(5, peer) + field(5, offline))
+        let endpoint = field(1, Array("ts".utf8)) + state + field(7, local) + group
+        send(field(1, field(1, Array("other".utf8)) + state) + field(1, endpoint))
+      } else {
+        precondition(url.lastPathComponent == "StartTailscalePing")
+        let query = field(1, Array("ts".utf8)) + field(2, Array("100.64.0.2".utf8))
+        precondition(body == Data([0, 0, 0, 0, UInt8(query.count)] + query))
+        let latency: [UInt8] = [9, 0, 0, 0, 0, 0, 0, 16, 64] // double 4.0
+        let relay = latency + field(5, Array("hkg".utf8))
+        send(relay)
+        if CommandLine.arguments.contains("--derp") { send(relay); send(relay) }
+        else { send(latency + [16, 1]) }
+      }
+      return
+    }
     let fields = (try? JSONDecoder().decode([String: String].self, from: body)) ?? [:]
     var status = 200
     let response: [String: Any]
@@ -288,10 +325,11 @@ private final class ControllerFixture: URLProtocol {
         let merge = localized("Include standalone Tailscale (estimate)")
         precondition((button(merge) != nil) == installed)
         precondition(labels(panel.view).contains(localized("Peer probe")) == installed)
-        let detect = button(localized("Automatically detect Tailscale"))!
-        detect.performClick(nil)
+        button(localized("Off"))!.performClick(nil)
+        button(localized("Save"))!.performClick(nil)
         precondition(!monitor.hasTailscale && !monitor.mergePeers && button(merge) == nil)
-        detect.performClick(nil)
+        button("Tailscale")!.performClick(nil)
+        button(localized("Save"))!.performClick(nil)
         precondition(monitor.hasTailscale == installed && (button(merge) != nil) == installed)
         precondition(panel.goBack())
         if installed {
@@ -299,6 +337,55 @@ private final class ControllerFixture: URLProtocol {
           try FileManager.default.removeItem(at: executable)
           monitor.refreshPanel()
           precondition(button("Tailnet") == nil && button(localized("All connections")) != nil)
+        }
+        if !installed && args.contains("--single") {
+          button(localized("Settings"))!.performClick(nil)
+          button("sing-box")!.performClick(nil)
+          panel.view.layoutSubtreeIfNeeded()
+          func editable(_ root: NSView) -> [NSTextField] {
+            if let field = root as? NSTextField, field.isEditable, !field.isHiddenOrHasHiddenAncestor { return [field] }
+            return root.subviews.flatMap(editable)
+          }
+          let inputs = editable(panel.view)
+          let target = inputs.first { $0.accessibilityLabel() == "sing-box API" }!
+          let password = inputs.compactMap { $0 as? NSSecureTextField }.last!
+          let tag = inputs.first { $0.accessibilityLabel() == localized("Endpoint tag") }!
+          func editAPI(_ text: String) {
+            target.stringValue = text
+            panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: target))
+          }
+          editAPI(monitor.controller.origin)
+          button(localized("Save"))!.performClick(nil)
+          precondition(monitor.tailnetAPI == nil)
+          editAPI("127.0.0.1:9095")
+          password.stringValue = "tail-test"
+          editAPI("localhost:9191")
+          precondition(password.stringValue.isEmpty)
+          editAPI("127.0.0.1:9095")
+          password.stringValue = "tail-test"
+          button(localized("Save"))!.performClick(nil)
+          for _ in 0..<100 where monitor.peerStatus == localized("Awaiting sample") {
+            try await Task.sleep(nanoseconds: 20_000_000)
+          }
+          precondition(monitor.peerStatus == localized("Specify a Tailscale endpoint tag"), monitor.peerStatus)
+          tag.stringValue = "ts"
+          button(localized("Save"))!.performClick(nil)
+          precondition(monitor.hasTailscale && !monitor.mergePeers && button(merge) == nil)
+          precondition(monitor.key == "local-test" && keys.values["tailnet.http://127.0.0.1:9095"] == "tail-test")
+          let restored = Monitor(defaults: defaults, keys: keys, configuration: session)
+          precondition(restored.tailnetAPI == monitor.tailnetAPI)
+          precondition(panel.goBack())
+          button("Tailnet")!.performClick(nil)
+          for _ in 0..<150 where monitor.probes["node"] == nil { try await Task.sleep(nanoseconds: 20_000_000) }
+          precondition(monitor.peers.localIP == "100.64.0.1" && monitor.peerID == "node", monitor.peerStatus)
+          precondition(monitor.peers.items["mobile"]?.Online == false)
+          let result = monitor.probes["node"]?.result
+          precondition(result?.latency == "4 ms" && result?.displayRoute == (args.contains("--derp") ? "DERP · HKG" : localized("Direct")))
+          precondition(labels(panel.view).contains("router") && labels(panel.view).contains("box"))
+          monitor.setOpen(false)
+          precondition(monitor.peers.items.isEmpty && !monitor.mergePeers && monitor.probingPeer == nil)
+          precondition(!FileManager.default.fileExists(atPath: calls.path))
+          print("Verified built-in Tailnet, tag selection, isolated credentials and", result!.displayRoute)
         }
         print("Verified", tailState, monitor.config?.mode ?? "", "with", count, "side cards")
         return

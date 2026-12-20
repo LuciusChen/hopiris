@@ -190,7 +190,7 @@ func controllerError(_ error: Error) -> String {
   }
 }
 
-private final class SocketObserver: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+final class SocketObserver: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
   static let shared = SocketObserver {}
   // A controller must not redirect requests to a different endpoint.
   func urlSession(
@@ -245,8 +245,10 @@ struct TerminalProxy {
   private(set) var key: String?
   private let locateTailscale: () -> URL?
   private var tailscaleURL: URL?
-  var hasTailscale: Bool { tailscaleURL != nil }
-  var mergePeers: Bool { hasTailscale && defaults.bool(forKey: "mergePeers") }
+  private(set) var tailnetAPI: TailnetAPI?
+  private var activeEndpoint: String?
+  var hasTailscale: Bool { tailnetAPI != nil || tailscaleURL != nil }
+  var mergePeers: Bool { tailscaleURL != nil && defaults.bool(forKey: "mergePeers") }
   private(set) var total: Rate?, history: [(TimeInterval, Rate)] = []
   private(set) var flows = Flows(), peers = Peers(), proxies: [String: Outbound] = [:]
   private(set) var config: ControllerConfig?
@@ -336,25 +338,49 @@ struct TerminalProxy {
     defaults.register(defaults: ["autoDetectTailscale": true, "keepClosed": true,
       "hoverFreeze": true, "mergeApps": true, "dimIdle": true])
     readKey()
+    if let saved = defaults.stringArray(forKey: "tailnetAPI"), saved.count == 2,
+      let address = ControllerAddress(saved[0]) {
+      var api = TailnetAPI(address: address, tag: saved[1])
+      api.secret = try? keys.read(api.account)
+      tailnetAPI = api
+    }
   }
   private func readKey() {
     do { key = try keys.read(controller.account(in: defaults)) }
     catch { apiStatus = error.localizedDescription }
   }
-  func save(_ address: ControllerAddress, secret: String) throws {
-    guard address != controller || secret != key else { return }
-    let account = address.account(in: defaults)
-    let value: String
-    if secret.isEmpty && (address != controller || key == nil) {
-      value = try keys.read(account)
-    } else {
-      try keys.save(secret, for: account)
-      value = secret
+  func save(_ address: ControllerAddress, secret: String, tailnet: TailnetAPI? = nil, detectTailscale: Bool? = nil) throws {
+    func store(_ input: String, previous: String?, account: String) throws -> String {
+      if input == previous { return input }
+      if input.isEmpty && previous == nil { return try keys.read(account) }
+      try keys.save(input, for: account)
+      return input
     }
-    defaults.set(address.origin, forKey: "controllerAddress")
-    controller = address
-    key = value
-    start()
+    var next = tailnet
+    if var api = next {
+      guard api.address != address else { throw Failure(localized("Enter a separate sing-box API port")) }
+      let previous = api.address == tailnetAPI?.address ? tailnetAPI?.secret : nil
+      api.secret = try store(api.secret ?? "", previous: previous, account: api.account)
+      next = api
+    }
+    let value = try store(secret, previous: address == controller ? key : nil, account: address.account(in: defaults))
+    let detectionChanged = detectTailscale.map { $0 != defaults.bool(forKey: "autoDetectTailscale") } ?? false
+    if let detectTailscale { defaults.set(detectTailscale, forKey: "autoDetectTailscale") }
+    let restartPeers = next != tailnetAPI || detectionChanged || (next != nil && (peers.backend == nil || address != controller))
+    if next != tailnetAPI {
+      defaults.set(next.map { [$0.address.origin, $0.tag] }, forKey: "tailnetAPI")
+      tailnetAPI = next
+    }
+    if restartPeers { stopPeers() }
+    if address != controller || key != value {
+      defaults.set(address.origin, forKey: "controllerAddress")
+      controller = address
+      key = value
+      start()
+    } else if restartPeers {
+      syncPeerSampling()
+      onChange(.all)
+    }
   }
   func request(_ parts: [String], ws: Bool = false, query: [URLQueryItem] = []) throws -> URLRequest {
     guard let key else { throw Failure(apiStatus) }
@@ -510,39 +536,66 @@ struct TerminalProxy {
     syncPeerSampling()
     onChange(.all)
   }
+  private func stopPeers(clearProbes: Bool = true) {
+    peerJob?.cancel()
+    peerJob = nil
+    peers = Peers()
+    peerStatus = localized("Awaiting sample")
+    if clearProbes {
+      activeEndpoint = nil
+      discardMissingProbes()
+    }
+  }
+
+  private func updatePeers(_ state: TailStatus, endpoint: String? = nil) {
+    guard !Task.isCancelled else { return }
+    let oldPeers = peers, oldStatus = peerStatus
+    if activeEndpoint != endpoint {
+      peers = Peers()
+      discardMissingProbes()
+      activeEndpoint = endpoint
+    }
+    peers.ingest(state, at: ProcessInfo.processInfo.systemUptime)
+    if state.BackendState != "Running" {
+      peerStatus = localized("Disconnected")
+    } else if peers.items.isEmpty {
+      peerStatus = localized("No peers")
+    } else if let endpoint {
+      peerStatus = endpoint
+    } else {
+      peerStatus = peers.total == nil ? localized("Sampling…") : localized("Peers counted separately")
+    }
+    discardMissingProbes()
+    if open, probingPeer == nil, let id = peerID { probeIfDue(id) }
+    if peerStatus != oldStatus || !peers.sameDevices(as: oldPeers) { onChange(.peers) }
+    else if mergePeers { onChange(.traffic) }
+  }
+
   func syncPeerSampling() {
-    let executable = controller.isLocal && defaults.bool(forKey: "autoDetectTailscale") ? locateTailscale() : nil
+    let detect = tailnetAPI == nil && controller.isLocal && defaults.bool(forKey: "autoDetectTailscale")
+    let executable = detect ? locateTailscale() : nil
     let changed = executable != tailscaleURL
     tailscaleURL = executable
-    let sample = executable != nil && (open || mergePeers)
-    if changed || !sample {
-      peerJob?.cancel()
-      peerJob = nil
-      peers = Peers()
-      peerStatus = localized("Awaiting sample")
-      if changed { discardMissingProbes() }
-    }
-    guard sample, let executable, peerJob == nil else { return }
-    peerJob = Task {
+    let sample = hasTailscale && (open || mergePeers)
+    if changed || !sample { stopPeers(clearProbes: changed) }
+    guard sample, peerJob == nil else { return }
+    peerJob = Task { [tailnetAPI] in
       while !Task.isCancelled {
-        let oldPeers = peers, oldStatus = peerStatus
         var seconds: UInt64 = open ? 3 : 10
         do {
-          let data = try await TailCommand().run(executable, ["status", "--json"])
-          try Task.checkCancellation()
-          let state = try JSONDecoder().decode(TailStatus.self, from: data)
-          peers.ingest(state, at: ProcessInfo.processInfo.systemUptime)
-          if state.BackendState != "Running" {
-            peerStatus = localized("Disconnected")
-            seconds = 15
-          } else if peers.items.isEmpty {
-            peerStatus = localized("No peers")
-          } else {
-            peerStatus = peers.total == nil ? localized("Sampling…") : localized("Peers counted separately")
+          if let tailnetAPI {
+            try await tailnetAPI.subscribe(session) { tag, state in self.updatePeers(state, endpoint: tag) }
+            throw URLError(.networkConnectionLost)
+          } else if let executable {
+            let data = try await TailCommand().run(executable, ["status", "--json"])
+            try Task.checkCancellation()
+            let state = try JSONDecoder().decode(TailStatus.self, from: data)
+            updatePeers(state)
+            if state.BackendState != "Running" { seconds = 15 }
           }
         } catch {
           if Task.isCancelled { return }
-          if !FileManager.default.isExecutableFile(atPath: executable.path) {
+          if let executable, !FileManager.default.isExecutableFile(atPath: executable.path) {
             peerJob = nil
             syncPeerSampling()
             onChange(.all)
@@ -550,11 +603,11 @@ struct TerminalProxy {
           }
           seconds = 20
           peers = Peers()
-          peerStatus = localized("Standalone client unavailable")
+          discardMissingProbes()
+          peerStatus = (error as? Failure)?.message
+            ?? localized(tailnetAPI == nil ? "Standalone client unavailable" : "sing-box API unavailable")
+          onChange(.peers)
         }
-        discardMissingProbes()
-        if open, probingPeer == nil, let id = peerID { probeIfDue(id) }
-        onChange(peerStatus == oldStatus && peers.sameDevices(as: oldPeers) ? .traffic : .peers)
         try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
       }
     }
@@ -565,6 +618,7 @@ struct TerminalProxy {
       let interval: UInt64 = open ? 15_000_000_000 : 60_000_000_000
       if deferFirst { try? await Task.sleep(nanoseconds: interval) }
       while !Task.isCancelled {
+        if open, tailnetAPI != nil, probingPeer == nil, let id = peerID { probeIfDue(id) }
         if open || defaults.string(forKey: "menuStyle") == "node" { await loadRouting() }
         else { await loadMode() }
         try? await Task.sleep(nanoseconds: interval)
@@ -660,18 +714,23 @@ struct TerminalProxy {
     if let id = probingPeer, peers.items[id] == nil { cancelProbe() }
   }
   func probe(_ id: String) {
-    guard let executable = tailscaleURL, open, peers.items[id]?.Online != false, let ip = peers.items[id]?.TailscaleIPs?.first, isIPAddress(ip) else {
+    guard open, peers.items[id]?.Online != false, let ip = peers.items[id]?.TailscaleIPs?.first, isIPAddress(ip) else {
       return
     }
     probeJob?.cancel()
     probingPeer = id
     onChange(.peers)
     probeJob = Task {
-      let data = try? await TailCommand().run(executable, ["ping", "--c", "3", "--timeout", "2s", ip])
+      let result: ProbeResult?
+      if let tailnetAPI, let activeEndpoint {
+        result = try? await tailnetAPI.ping(session, endpoint: activeEndpoint, ip: ip)
+      } else if let tailscaleURL {
+        let data = try? await TailCommand().run(tailscaleURL, ["ping", "--c", "3", "--timeout", "2s", ip])
+        let pong = data.flatMap { String(decoding: $0, as: UTF8.self).split(separator: "\n").last { $0.contains("pong from") } }
+        result = pong.flatMap { ProbeResult(line: String($0), at: Date()) }
+      } else { result = nil }
       guard !Task.isCancelled else { return }
-      let now = Date()
-      let pong = data.flatMap { String(decoding: $0, as: UTF8.self).split(separator: "\n").last { $0.contains("pong from") } }
-      probes[id] = (now, pong.flatMap { ProbeResult(line: String($0), at: now) })
+      probes[id] = (Date(), result)
       probingPeer = nil
       probeJob = nil
       onChange(.peers)
@@ -830,6 +889,7 @@ struct TerminalProxy {
       readKey()
       guard key != nil else { onChange(.all); return }
     }
+    if tailnetAPI != nil && peers.backend == nil { stopPeers() }
     if total == nil { start(); return }
     syncPeerSampling()
     restartDetails()
