@@ -270,24 +270,99 @@ private final class SegmentTrack: Surface {
   }
 }
 private final class Sparkline: NSView {
-  var samples: [(TimeInterval, Rate)] = [] { didSet { needsDisplay = true } }
-  override func draw(_ dirtyRect: NSRect) {
-    guard samples.count > 1, let end = samples.last?.0 else { return }
-    let peak = max(1, samples.reduce(0) { max($0, $1.1.up, $1.1.down) })
-    for (key, color) in [(\Rate.down, Ink.green), (\Rate.up, Ink.purple)] {
-      let p = NSBezierPath()
-      for (i, pair) in samples.enumerated() {
-        let point = NSPoint(
-          x: max(0, 1 - (end - pair.0) / 60) * bounds.width,
-          y: 2 + pair.1[keyPath: key] / peak * max(1, bounds.height - 4))
-        if i == 0 { p.move(to: point) } else { p.line(to: point) }
-      }
-      p.lineWidth = key == \Rate.up ? 1 : 1.5
-      p.lineJoinStyle = .round
-      if key == \Rate.up { p.setLineDash([2, 2], count: 2, phase: 0) }
-      color.setStroke()
-      p.stroke()
+  private let upload = (line: CAShapeLayer(), area: CAShapeLayer())
+  private let download = (line: CAShapeLayer(), area: CAShapeLayer())
+  private let fade = CAGradientLayer()
+  private var previous: (time: Double, peak: Double)?
+  var samples: [(TimeInterval, Rate)] = [] {
+    didSet { if samples.last?.0 != oldValue.last?.0 { needsDisplay = true } }
+  }
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    fade.colors = [0.0, 0.6, 1.0, 1.0].map { NSColor.black.withAlphaComponent($0).cgColor }
+    fade.locations = [0, 0.18, 0.74, 1]
+    fade.startPoint = .zero
+    fade.endPoint = CGPoint(x: 1, y: 0)
+    layer?.mask = fade
+    for (line, area) in [upload, download] {
+      line.lineWidth = 1.1
+      line.lineCap = .round
+      line.lineJoin = .round
+      line.fillColor = nil
+      area.opacity = 0.15
+      layer?.addSublayer(area)
+      layer?.addSublayer(line)
     }
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  override var wantsUpdateLayer: Bool { true }
+
+  override func updateLayer() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    fade.frame = bounds
+    guard let end = samples.last?.0, let prior = samples.dropLast().last else {
+      previous = nil
+      for shape in [upload.line, upload.area, download.line, download.area] {
+        shape.removeAnimation(forKey: "flow")
+        shape.path = nil
+      }
+      return
+    }
+    // Use one scale for both directions. Don't magnify idle traffic to full height.
+    let peak = samples.reduce(1000.0) { max($0, $1.1.up, $1.1.down) }
+    let animate = previous?.time == prior.0 && window?.isVisible == true
+      && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      && samples.contains { $0.1 != prior.1 }
+    for (trace, color, direction) in [(upload, Ink.purple, 1.0), (download, Ink.green, -1.0)] {
+      trace.line.strokeColor = color.cgColor
+      trace.area.fillColor = color.cgColor
+      let next = paths(end, peak: peak, direction: direction)
+      let from = animate ? previous.map { paths($0.time, peak: $0.peak, direction: direction) } : nil
+      for (shape, path, start) in [(trace.line, next.line, from?.line), (trace.area, next.area, from?.area)] {
+        shape.frame = bounds
+        shape.contentsScale = layer?.contentsScale ?? 2
+        shape.path = path
+        if let start {
+          let slide = CABasicAnimation(keyPath: "path")
+          slide.fromValue = start
+          slide.toValue = path
+          slide.duration = min(1, end - prior.0)
+          slide.timingFunction = CAMediaTimingFunction(name: .linear)
+          shape.add(slide, forKey: "flow")
+        } else if previous?.time != end { shape.removeAnimation(forKey: "flow") }
+      }
+    }
+    previous = (end, peak)
+  }
+
+  private func paths(_ end: Double, peak: Double, direction: CGFloat) -> (line: CGPath, area: CGPath) {
+    let line = CGMutablePath()
+    let baseline = bounds.midY + 1.25 * direction
+    var last = CGPoint.zero
+    for (i, (t, rate)) in samples.enumerated() {
+      let value = direction > 0 ? rate.up : rate.down
+      // Start the incoming sample at the previous tip so both paths have the same point count.
+      let point = t > end ? last : CGPoint(
+        x: (1 - (end - t) / 60) * (bounds.width - 3),
+        y: baseline + direction * max(0, value) / peak * (bounds.midY - 2.75))
+      if i == 0 { line.move(to: point) }
+      else {
+        let middle = CGPoint(x: (last.x + point.x) / 2, y: (last.y + point.y) / 2)
+        line.addQuadCurve(to: middle, control: last)
+      }
+      last = point
+    }
+    line.addLine(to: last)
+    let area = CGMutablePath()
+    area.addPath(line)
+    area.addLine(to: CGPoint(x: last.x, y: baseline))
+    area.addLine(to: CGPoint(x: line.boundingBox.minX, y: baseline))
+    area.closeSubpath()
+    return (line, area)
   }
 }
 
@@ -903,8 +978,9 @@ private let cardInset: CGFloat = 7
     let stripViews = line([down, up, space(), spark, test], gap: 7)
     pin(stripViews, to: strip, x: 8)
     strip.heightAnchor.constraint(equalToConstant: 36).isActive = true
-    spark.widthAnchor.constraint(equalToConstant: 74).isActive = true
-    spark.heightAnchor.constraint(equalToConstant: 21).isActive = true
+    down.widthAnchor.constraint(greaterThanOrEqualToConstant: 74).isActive = true
+    spark.widthAnchor.constraint(equalToConstant: 120).isActive = true
+    spark.heightAnchor.constraint(equalToConstant: 26).isActive = true
     spark.setAccessibilityLabel(localized("60-second throughput"))
     test.toolTip = localized("Measure outbound URL latency")
     test.run = { [weak self] in self?.monitor.testExits() }
