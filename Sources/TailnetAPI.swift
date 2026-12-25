@@ -142,7 +142,7 @@ struct TailnetAPI: Equatable {
           guard try finalStatus(payload) else { throw URLError(.badServerResponse) }
           return
         }
-        if try await consume(Message(payload[...])) { return }
+        if try await consume(Message(payload)) { return }
       }
       task.resume()
     }
@@ -187,13 +187,13 @@ private final class ResponseBody: NSObject, URLSessionDataDelegate, @unchecked S
 // HTTP and WebSocket messages may split either the five-byte prefix or the payload.
 private struct Frames {
   var data = Data()
-  mutating func next() throws -> (UInt8, [UInt8])? {
+  mutating func next() throws -> (UInt8, Data)? {
     guard data.count >= 5, let flag = data.first else { return nil }
     guard flag == 0 || flag == 128 else { throw URLError(.cannotDecodeContentData) }
     let size = data.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
     guard size <= 4 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
     guard data.count >= 5 + size else { return nil }
-    let payload = Array(data.dropFirst(5).prefix(size))
+    let payload = data.dropFirst(5).prefix(size)
     data.removeFirst(5 + size)
     return (flag, payload)
   }
@@ -223,7 +223,7 @@ private func checkStatus(_ status: String, message: String?) throws {
   }
 }
 
-private func finalStatus(_ bytes: [UInt8]) throws -> Bool {
+private func finalStatus(_ bytes: Data) throws -> Bool {
   let lines = String(decoding: bytes, as: UTF8.self).split(whereSeparator: \.isNewline)
   func value(_ key: String) -> String? {
     lines.first { $0.lowercased().hasPrefix(key) }?.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
@@ -235,7 +235,7 @@ private func finalStatus(_ bytes: [UInt8]) throws -> Bool {
 
 // Nested fields share the frame buffer.
 private struct Message {
-  var bytes = [Int: [ArraySlice<UInt8>]]()
+  var bytes = [Int: [Data]]()
   private var values = [Int: UInt64]()
   func number(_ key: Int) -> UInt64 { values[key] ?? 0 }
   func text(_ key: Int) -> String? {
@@ -250,7 +250,7 @@ private struct Message {
       LastSeen: seen > 0 && seen < 253402300800 ? Date(timeIntervalSince1970: Double(seen)).ISO8601Format() : nil,
       OS: text(3), canReceiveFiles: number(17) != 0)
   }
-  init(_ input: ArraySlice<UInt8>) throws {
+  init(_ input: Data) throws {
     var data = input
     let invalid = URLError(.cannotDecodeContentData)
     func varint() throws -> UInt64 {
@@ -333,7 +333,7 @@ extension TailnetAPI {
         header = true
       } else {
         guard let bytes = reply.bytes[2]?.last, bytes.count <= file.size - written else { throw URLError(.badServerResponse) }
-        try output.write(contentsOf: Data(bytes))
+        try output.write(contentsOf: bytes)
         written += Int64(bytes.count)
         let now = ProcessInfo.processInfo.systemUptime
         if now - last > 0.15 && file.size > 0 {
@@ -410,7 +410,7 @@ extension TailnetAPI {
           }
           continue
         }
-        guard let bytes = try Message(payload[...]).bytes[1]?.last else { continue } // byte acknowledgement
+        guard let bytes = try Message(payload).bytes[1]?.last else { continue } // byte acknowledgement
         let update = try Message(bytes)
         guard completed < sizes.count, update.number(1) == completed, update.number(2) <= sizes[completed]
         else { throw URLError(.badServerResponse) }

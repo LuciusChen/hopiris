@@ -976,6 +976,7 @@ private let cardInset: CGFloat = 7
   }
   private lazy var folderButton = FlatButton("", symbol: "chevron.down") { [weak self] in self?.chooseSaveFolder() }
   private var inboxJob: Task<Void, Never>?, readJob: Task<Void, Never>?
+  private var deleteJobs: [String: Task<Void, Never>] = [:]
   private var inboxAPI: TailnetAPI?, inboxFiles: [InboxFile]?
   private var inboxRows: [InboxRow] = []
   private var unsavedFiles: [InboxFile] {
@@ -1114,8 +1115,10 @@ private let cardInset: CGFloat = 7
   private var secretAddress: ControllerAddress?
   private let copyButton = FlatButton(localized("Copy proxy env"), symbol: "terminal")
   private let apiState = label("", size: 11), tailState = label("", size: 11)
-  init(_ monitor: Monitor) {
+  private let showAlert: @MainActor (NSAlert) -> NSApplication.ModalResponse
+  init(_ monitor: Monitor, showAlert: @escaping @MainActor (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }) {
     self.monitor = monitor
+    self.showAlert = showAlert
     super.init(nibName: nil, bundle: nil)
   }
   required init?(coder: NSCoder) { fatalError() }
@@ -2372,6 +2375,8 @@ private extension Panel {
   func stopInbox() {
     inboxJob?.cancel()
     readJob?.cancel()
+    for job in deleteJobs.values { job.cancel() }
+    deleteJobs.removeAll()
     inboxJob = nil
     readJob = nil
     inboxAPI = nil
@@ -2528,7 +2533,7 @@ private extension Panel {
       alert.informativeText = via + "\n\n" + names + (dropped.count > 3 ? "\n… (\(dropped.count))" : "")
       alert.addButton(withTitle: localized("Send"))
       alert.addButton(withTitle: localized("Cancel"))
-      guard runDialog(alert.runModal) == .alertFirstButtonReturn else { return }
+      guard runDialog({ showAlert(alert) }) == .alertFirstButtonReturn else { return }
       urls = dropped
     }
     guard monitor.taildrop == source, monitor.sendTarget(peer) == target else { tell(localized("Disconnected")); return }
@@ -2568,17 +2573,30 @@ private extension Panel {
   }
 
   func deleteFile(_ file: InboxFile, via api: TailnetAPI) {
+    guard deleteJobs[file.name] == nil else { return }
     let alert = NSAlert()
     alert.messageText = localized("Delete from %@’s inbox?", localName.stringValue)
     alert.informativeText = file.name + "\n" + localized("Saved copies on this Mac are unaffected.")
     alert.addButton(withTitle: localized("Delete")).hasDestructiveAction = true
     alert.addButton(withTitle: localized("Cancel")).keyEquivalent = "\u{1b}"
-    guard runDialog(alert.runModal) == .alertFirstButtonReturn, api == inboxAPI,
-      inboxFiles?.contains(file) == true else { return }
-    Task {
+    guard runDialog({ showAlert(alert) }) == .alertFirstButtonReturn, api == inboxAPI,
+      inboxFiles?.contains(file) == true, deleteJobs[file.name] == nil else { return }
+    deleteJobs[file.name] = Task {
+      guard !Task.isCancelled else { return }
+      var failure: Error?
       do { try await api.delete(monitor.session, file: file) }
-      catch { if api == inboxAPI { tell(error.localizedDescription) } }
+      catch { failure = error }
+      guard !Task.isCancelled else { return }
+      deleteJobs[file.name] = nil
+      if let failure { tell(failure.localizedDescription) }
+      else if let files = inboxFiles, files.contains(file) {
+        // The subscription may already have removed it or delivered a replacement.
+        updateInbox(files.filter { $0 != file })
+        return
+      }
+      updateTransfer()
     }
+    updateTransfer()
   }
 
   func retryTransfer() {
@@ -2614,9 +2632,11 @@ private extension Panel {
       inboxCount.tint = done ? Ink.green : Ink.tileText
       inboxCount.stringValue = done ? localized("All saved") : pending > 0 ? localized("%ld unsaved", pending) : localized("Receiving")
       saveAll.isHidden = pending == 0
-      saveAll.isEnabled = !running
+      saveAll.isEnabled = !running && deleteJobs.isEmpty
       folderButton.isEnabled = !running
-      for row in inboxRows { row.update(saved: monitor.savedFiles[row.file], busy: running) }
+      for row in inboxRows {
+        row.update(saved: monitor.savedFiles[row.file], busy: running || deleteJobs[row.file.name] != nil)
+      }
     }
 
     var host: NSStackView? = job == nil ? nil : outer

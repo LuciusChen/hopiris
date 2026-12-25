@@ -11,7 +11,7 @@ private final class ControllerFixture: URLProtocol {
   private static var mode = CommandLine.arguments.contains("--global") ? "Global" : CommandLine.arguments.contains("--direct") ? "Direct" : "Rule"
   private static var choice = "Auto"
   private static var failFirstDownload = true, disconnectInbox = true
-  private static var markRequests = 0
+  private static var markRequests = 0, deleteRequests = 0
   static var readAttempts: Int {
     lock.lock()
     defer { lock.unlock() }
@@ -77,7 +77,7 @@ private final class ControllerFixture: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
             return
           }
-          let ready = ["文件.txt", "批次.csv", "报告.pdf"].flatMap { filename -> [UInt8] in
+          let ready = ["文件.txt", "批次.csv", "报告.pdf", "remove.txt"].flatMap { filename -> [UInt8] in
             field(2, field(1, Array(filename.utf8)) + [16, 3] + field(3, Array("router".utf8)))
           }
           for progress: UInt8 in [1, 4] {
@@ -88,6 +88,12 @@ private final class ControllerFixture: URLProtocol {
         case "MarkTaildropInboxRead":
           Self.markRequests += 1
           if Self.markRequests == 1 { rpcStatus = "grpc-status: 14\r\n" }
+          else { send([]) }
+        case "DeleteTaildropFile":
+          precondition(body.dropFirst(5) == Data(tag + field(2, Array("remove.txt".utf8))))
+          Self.deleteRequests += 1
+          precondition(Self.deleteRequests <= 2)
+          if Self.deleteRequests == 1 { rpcStatus = "grpc-status: 14\r\n" }
           else { send([]) }
         case "DownloadTaildropFile":
           let requested = String(decoding: body.dropFirst(5 + tag.count + 2), as: UTF8.self)
@@ -260,7 +266,12 @@ private final class ControllerFixture: URLProtocol {
       })
       monitor.syncPeerSampling()
       await monitor.loadRouting()
-      let panel = Panel(monitor)
+      var deletePrompts = 0
+      let panel = Panel(monitor) { alert in
+        precondition(alert.informativeText.hasPrefix("remove.txt\n") && alert.buttons.first?.hasDestructiveAction == true)
+        deletePrompts += 1
+        return deletePrompts == 1 ? .alertSecondButtonReturn : .alertFirstButtonReturn
+      }
       monitor.onChange = { panel.refresh($0) }
       _ = panel.view
       panel.refresh()
@@ -596,6 +607,21 @@ private final class ControllerFixture: URLProtocol {
           precondition(labels(panel.view).contains("文件.txt") && labels(panel.view).contains(localized("Receiving") + " 40%"))
           precondition(button(localized("Save to Mac")) != nil && button(localized("Send")) == nil)
           precondition(button(localized("Save As")) != nil && button(localized("Save All")) != nil)
+          // Cancel once, then fail the first confirmed request and retry.
+          let remove = findButton(panel.view) { $0.accessibilityLabel() == localized("Delete") + " · remove.txt" }!
+          remove.performClick(nil)
+          precondition(deletePrompts == 1 && remove.isEnabled)
+          remove.performClick(nil)
+          precondition(!remove.isEnabled && button(localized("Save All"))?.isEnabled == false)
+          precondition(button(localized("Save to Mac"))?.isEnabled == true)
+          remove.performClick(nil)
+          for _ in 0..<200 where !remove.isEnabled { try await Task.sleep(nanoseconds: 10_000_000) }
+          precondition(remove.isEnabled && labels(panel.view).contains("remove.txt"))
+          precondition(deletePrompts == 2)
+          remove.performClick(nil)
+          for _ in 0..<200 where labels(panel.view).contains("remove.txt") { try await Task.sleep(nanoseconds: 10_000_000) }
+          precondition(!labels(panel.view).contains("remove.txt") && button(localized("Save All"))?.isEnabled == true)
+          print("Verified delete confirmation, duplicate click protection, failure and retry")
           let dest = directory.appendingPathComponent("renamed.txt")
           let original = Data([42])
           try original.write(to: dest)
