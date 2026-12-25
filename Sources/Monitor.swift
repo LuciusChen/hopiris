@@ -112,6 +112,27 @@ struct AccessKey: ControllerKeys {
 
 // Read stdout before waiting: the peer list can exceed the pipe buffer.
 final class TailCommand: @unchecked Sendable {
+  // This only lists waiting metadata. "file get" would move the actual files.
+  static func inbox(_ cli: URL) async throws -> InboxCounts {
+    struct WaitingFile: Decodable { let Name: String }
+    let data = try await TailCommand().run(cli, ["debug", "--file=get"])
+    let count = try JSONDecoder().decode([WaitingFile]?.self, from: data)?.count ?? 0
+    return InboxCounts(waiting: count, receiving: 0, unread: 0)
+  }
+
+  // "wrote <original> as <actual path> (<size> bytes)" includes any conflict suffix.
+  static func receivedFiles(_ output: Data, in folder: URL) -> [URL] {
+    let marker = " as " + (folder.path == "/" ? "/" : folder.path + "/")
+    return String(decoding: output, as: UTF8.self).split(separator: "\n").compactMap { line in
+      guard line.hasPrefix("wrote "), line.hasSuffix(" bytes)"),
+        let path = line.range(of: marker), let size = line.range(of: " (", options: .backwards),
+        path.upperBound < size.lowerBound else { return nil }
+      let name = line[path.upperBound..<size.lowerBound]
+      guard name != ".", name != "..", !name.contains("/") else { return nil }
+      return folder.appendingPathComponent(String(name), isDirectory: false)
+    }
+  }
+
   private let lock = NSLock()
   private var process: Process?
   private var cancelled = false
@@ -131,7 +152,7 @@ final class TailCommand: @unchecked Sendable {
       .filter { $0.hasPrefix("/") }.map { String($0) + "/tailscale" }
     return (paths + searchPath).first(where: FileManager.default.isExecutableFile(atPath:)).map { URL(fileURLWithPath: $0) }
   }
-  func run(_ executable: URL, _ arguments: [String]) async throws -> Data {
+  func run(_ executable: URL, _ arguments: [String], transfer: Bool = false) async throws -> Data {
     try await withTaskCancellationHandler(
       operation: {
         try await withCheckedThrowingContinuation { continuation in
@@ -141,7 +162,7 @@ final class TailCommand: @unchecked Sendable {
             p.executableURL = executable
             p.arguments = arguments
             p.standardOutput = pipe
-            p.standardError = FileHandle.nullDevice
+            p.standardError = transfer ? pipe : FileHandle.nullDevice
             self.lock.lock()
             if self.cancelled {
               self.lock.unlock()
@@ -156,15 +177,19 @@ final class TailCommand: @unchecked Sendable {
             self.process = p
             self.lock.unlock()
             let timeout = DispatchWorkItem { [weak self] in self?.cancel() }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 8, execute: timeout)
+            if !transfer { DispatchQueue.global().asyncAfter(deadline: .now() + 8, execute: timeout) }
             let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             timeout.cancel()
             self.lock.lock()
             self.process = nil
             self.lock.unlock()
-            // A stopped client can return status JSON with a nonzero exit, and a timed-out
-            // ping can still contain a pong. Each caller validates its own response.
+            // Status and ping may return useful output even on failure. File transfers must succeed.
+            if transfer && p.terminationStatus != 0 {
+              let detail = bytes.split(separator: 10).last.map { String(decoding: $0.prefix(512), as: UTF8.self) }
+              continuation.resume(throwing: Failure(detail ?? localized("Transfer interrupted")))
+              return
+            }
             continuation.resume(returning: bytes)
           }
         }
@@ -237,7 +262,7 @@ struct TerminalProxy {
 }
 
 @MainActor final class Monitor {
-  enum Change { case all, traffic, connections, routes, peers, progress }
+  enum Change { case all, traffic, connections, routes, peers, progress, transfer, transferProgress }
   var onChange: (Change) -> Void = { _ in }
   let defaults: UserDefaults
   private let keys: ControllerKeys
@@ -245,8 +270,30 @@ struct TerminalProxy {
   private(set) var key: String?
   private let locateTailscale: () -> URL?
   private var tailscaleURL: URL?
+  var peerListVisible = false {
+    didSet { if peerListVisible && !oldValue { refreshStandaloneInbox() } }
+  }
   private(set) var tailnetAPI: TailnetAPI?
   private var activeEndpoint: String?
+  var taildrop: FileTransfer.Source? {
+    if let api = tailnetAPI {
+      guard let activeEndpoint, peers.inbox != nil else { return nil }
+      return .singBox(TailnetAPI(address: api.address, tag: activeEndpoint, secret: api.secret))
+    }
+    guard let tailscaleURL, peers.backend == "Running" else { return nil }
+    return .tailscale(tailscaleURL)
+  }
+  func sendTarget(_ id: String) -> String? {
+    guard let peer = peers.items[id], peer.Online == true else { return nil }
+    switch taildrop {
+    case .singBox: return peer.ID == id && peer.canReceiveFiles == true ? id : nil
+    case .tailscale:
+      // ipnstate.TaildropTargetAvailable in tailscale status --json.
+      guard peer.TaildropTarget == 1, let ip = peer.TailscaleIPs?.first, isIPAddress(ip) else { return nil }
+      return ip.contains(":") ? "[\(ip)]:" : ip + ":"
+    case nil: return nil
+    }
+  }
   var hasTailscale: Bool { tailnetAPI != nil || tailscaleURL != nil }
   var mergePeers: Bool { tailscaleURL != nil && defaults.bool(forKey: "mergePeers") }
   private(set) var total: Rate?, history: [(TimeInterval, Rate)] = []
@@ -321,7 +368,16 @@ struct TerminalProxy {
     proxyJob: Task<Void, Never>?
   private var peerJob: Task<Void, Never>?, probeJob: Task<Void, Never>?,
     actionJob: Task<Void, Never>?
-  private let session: URLSession
+  let session: URLSession
+  private var transferJob: Task<Void, Never>?
+  private(set) var transfer: FileTransfer?
+  private(set) var savedFiles: [InboxFile: URL] = [:]
+
+  func retainSavedFiles(in files: [InboxFile]) {
+    guard !savedFiles.isEmpty else { return }
+    let present = Set(files)
+    savedFiles = savedFiles.filter { present.contains($0.key) }
+  }
   init(defaults: UserDefaults = .standard, keys: ControllerKeys = AccessKey(),
        configuration: URLSessionConfiguration = .ephemeral,
        locateTailscale: @escaping () -> URL? = TailCommand.locate) {
@@ -368,6 +424,8 @@ struct TerminalProxy {
     if let detectTailscale { defaults.set(detectTailscale, forKey: "autoDetectTailscale") }
     let restartPeers = next != tailnetAPI || detectionChanged || (next != nil && (peers.backend == nil || address != controller))
     if next != tailnetAPI {
+      savedFiles.removeAll()
+      dismissTransfer()
       defaults.set(next.map { [$0.address.origin, $0.tag] }, forKey: "tailnetAPI")
       tailnetAPI = next
     }
@@ -551,6 +609,8 @@ struct TerminalProxy {
     guard !Task.isCancelled else { return }
     let oldPeers = peers, oldStatus = peerStatus
     if activeEndpoint != endpoint {
+      savedFiles.removeAll()
+      if transfer?.source.api?.tag != endpoint { dismissTransfer() }
       peers = Peers()
       discardMissingProbes()
       activeEndpoint = endpoint
@@ -571,12 +631,21 @@ struct TerminalProxy {
     else if mergePeers { onChange(.traffic) }
   }
 
+  // Wake the existing sampler on entry and after a receive, without a second polling loop.
+  private func refreshStandaloneInbox() {
+    guard open, peerListVisible, tailscaleURL != nil else { return }
+    peerJob?.cancel()
+    peerJob = nil
+    syncPeerSampling()
+  }
+
   func syncPeerSampling() {
     let detect = tailnetAPI == nil && controller.isLocal && defaults.bool(forKey: "autoDetectTailscale")
     let executable = detect ? locateTailscale() : nil
     let changed = executable != tailscaleURL
     tailscaleURL = executable
     let sample = hasTailscale && (open || mergePeers)
+    if changed, case .tailscale = transfer?.source { dismissTransfer() }
     if changed || !sample { stopPeers(clearProbes: changed) }
     guard sample, peerJob == nil else { return }
     peerJob = Task { [tailnetAPI] in
@@ -589,7 +658,10 @@ struct TerminalProxy {
           } else if let executable {
             let data = try await TailCommand().run(executable, ["status", "--json"])
             try Task.checkCancellation()
-            let state = try JSONDecoder().decode(TailStatus.self, from: data)
+            var state = try JSONDecoder().decode(TailStatus.self, from: data)
+            if open && peerListVisible && state.BackendState == "Running" {
+              state.inbox = try? await TailCommand.inbox(executable)
+            }
             updatePeers(state)
             if state.BackendState != "Running" { seconds = 15 }
           }
@@ -895,5 +967,135 @@ struct TerminalProxy {
     restartDetails()
     if let id = peerID { probe(id) }
     onChange(.all)
+  }
+}
+
+struct FileTransfer {
+  enum Source: Equatable {
+    case singBox(TailnetAPI), tailscale(URL)
+    var api: TailnetAPI? {
+      if case .singBox(let api) = self { return api }
+      return nil
+    }
+  }
+  enum Action {
+    case send([URL], peer: String, name: String)
+    case save([InboxFile], to: SaveTarget)
+    case receiveAll(URL)
+  }
+  enum Phase: Equatable { case running, finished(Date), interrupted(String) }
+  let source: Source, action: Action
+  var fraction = 0.0, sent = 0, phase = Phase.running
+  var savedURLs: [URL] = []
+  var completed: Int { sent + savedURLs.count }
+  var failures: [InboxFile: String] = [:]
+  var currentFile: InboxFile? {
+    guard case .save(let files, _) = action else { return nil }
+    if !running { return files.first { failures[$0] != nil } }
+    let index = completed + failures.count
+    return files.indices.contains(index) ? files[index] : nil
+  }
+  var running: Bool { phase == .running }
+  var error: String? {
+    if case .interrupted(let reason) = phase { return reason }
+    return nil
+  }
+  var progress: Double? { running && source.api != nil ? fraction : nil }
+  var destination: String {
+    switch action {
+    case .send(_, _, let name): return name
+    case .save(_, let target): return target.directory.lastPathComponent
+    case .receiveAll(let folder): return folder.lastPathComponent
+    }
+  }
+}
+
+// This task outlives the transient popover. Only the inbox subscription follows its page.
+extension Monitor {
+  func startTransfer(_ action: FileTransfer.Action, via source: FileTransfer.Source, resumingAt first: Int = 0) {
+    guard transferJob == nil, source == taildrop else { return }
+    var target: String?
+    if case .send(let files, let peer, _) = action {
+      guard files.indices.contains(first) else { return }
+      target = sendTarget(peer)
+    }
+    if case .save(let files, let destination) = action {
+      guard !files.isEmpty, files.allSatisfy({ $0.received == nil }) else { return }
+      if case .file = destination, files.count != 1 { return }
+    }
+    transfer = FileTransfer(source: source, action: action, sent: first)
+    transferJob = Task {
+      do {
+        switch (source, action) {
+        case (.singBox(let api), .send(let urls, _, _)):
+          guard let target else { throw Failure(localized("Offline")) }
+          try await api.send(session, files: Array(urls.dropFirst(first)), peer: target) { completed, fraction in
+            guard !Task.isCancelled, self.transferJob != nil else { return }
+            let advanced = self.transfer?.sent != first + completed
+            self.transfer?.sent = first + completed
+            self.transfer?.fraction = fraction
+            self.onChange(advanced ? .transfer : .transferProgress)
+          }
+        case (.singBox(let api), .save(let files, let destination)):
+          for (index, file) in files.enumerated() {
+            try Task.checkCancellation()
+            if index > 0 {
+              transfer?.fraction = Double(index) / Double(files.count)
+              onChange(.transfer)
+            }
+            do {
+              let url = try await api.download(session, file: file, to: destination) { fraction in
+                guard !Task.isCancelled else { return }
+                self.transfer?.fraction = (Double(index) + fraction) / Double(files.count)
+                self.onChange(.transferProgress)
+              }
+              try Task.checkCancellation()
+              savedFiles[file] = url
+              transfer?.savedURLs.append(url)
+            } catch {
+              try Task.checkCancellation()
+              transfer?.failures[file] = error.localizedDescription
+            }
+          }
+          if let file = files.first(where: { transfer?.failures[$0] != nil }),
+            let reason = transfer?.failures[file] { throw Failure(reason) }
+        case (.tailscale(let cli), .send(let urls, _, _)):
+          guard let target else { throw Failure(localized("Offline")) }
+          for (index, file) in urls.enumerated().dropFirst(first) {
+            try Task.checkCancellation()
+            _ = try transferFileSize(file)
+            _ = try await TailCommand().run(cli, ["file", "cp", file.path, target], transfer: true)
+            try Task.checkCancellation()
+            transfer?.sent = index + 1
+            onChange(.transfer)
+          }
+        case (.tailscale(let cli), .receiveAll(let folder)):
+          guard folder.isFileURL, try folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+          else { throw CocoaError(.fileNoSuchFile) }
+          let output = try await TailCommand().run(cli, ["file", "get", "--verbose", "--conflict=rename", folder.path], transfer: true)
+          try Task.checkCancellation()
+          transfer?.savedURLs = TailCommand.receivedFiles(output, in: folder)
+        default: throw Failure(localized("Disconnected"))
+        }
+        try Task.checkCancellation()
+        transfer?.phase = .finished(Date())
+      } catch {
+        guard !Task.isCancelled else { return }
+        transfer?.phase = .interrupted((error as? URLError)?.code == .networkConnectionLost
+          ? localized("Connection lost before confirmation") : error.localizedDescription)
+      }
+      transferJob = nil
+      if case .receiveAll = action { refreshStandaloneInbox() }
+      onChange(.transfer)
+    }
+    onChange(.transfer)
+  }
+
+  func dismissTransfer() {
+    guard transfer != nil else { return }
+    transferJob?.cancel()
+    transferJob = nil
+    transfer = nil
+    onChange(.transfer)
   }
 }

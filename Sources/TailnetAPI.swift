@@ -1,6 +1,56 @@
 import Foundation
 
-// Only the two server streams used by Tailnet, from sing-box's daemon/started_service.proto.
+struct InboxCounts: Equatable {
+  let waiting, receiving, unread: Int
+}
+
+struct InboxFile: Hashable {
+  let name: String, size: Int64, sender: String?, modified: UInt64
+  let received: Int64?
+}
+
+// Only an explicit Save As panel can authorize replacing an existing file.
+enum SaveTarget {
+  case folder(URL), file(URL)
+
+  var directory: URL {
+    switch self {
+    case .folder(let url): return url
+    case .file(let url): return url.deletingLastPathComponent()
+    }
+  }
+
+  func commit(_ temp: URL, name: String) throws -> URL {
+    switch self {
+    case .file(let url):
+      guard rename(temp.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+      return url
+    case .folder(let folder):
+      // Publish atomically. A separate existence check would race other writers.
+      let original = folder.appendingPathComponent(name, isDirectory: false)
+      let stem = original.deletingPathExtension().lastPathComponent
+      let suffix = String(name.dropFirst(stem.count))
+      var result = original, copy = 1
+      while renamex_np(temp.path, result.path, UInt32(RENAME_EXCL)) != 0 {
+        guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try Task.checkCancellation()
+        copy += 1
+        result = folder.appendingPathComponent("\(stem) \(copy)\(suffix)", isDirectory: false)
+      }
+      return result
+    }
+  }
+}
+
+func transferFileSize(_ url: URL) throws -> Int {
+  let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+  guard url.isFileURL, info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize else {
+    throw Failure(localized("Choose regular files only"))
+  }
+  return size
+}
+
+// The subset of sing-box's daemon/started_service.proto used by Tailnet.
 struct TailnetAPI: Equatable {
   let address: ControllerAddress
   let tag: String
@@ -31,22 +81,18 @@ struct TailnetAPI: Equatable {
         }
       }
       let local = try endpoint.bytes[7]?.last.map { try Message($0).device }
-      await receive(activeTag, TailStatus(BackendState: state, Peer: peers, local: local))
+      let counts = endpoint.number(11) == 0 ? nil : InboxCounts(
+        waiting: Int(UInt32(clamping: endpoint.number(12))), receiving: Int(UInt32(clamping: endpoint.number(13))),
+        unread: Int(UInt32(clamping: endpoint.number(14))))
+      await receive(activeTag, TailStatus(BackendState: state, Peer: peers, local: local, inbox: counts))
       return false
     }
   }
 
   func ping(_ session: URLSession, endpoint: String, ip: String) async throws -> ProbeResult? {
-    var payload = [UInt8]()
-    for (key, string) in [(UInt8(10), endpoint), (UInt8(18), ip)] {
-      payload.append(key)
-      var n = string.utf8.count
-      while n >= 128 { payload.append(UInt8(n & 127) | 128); n >>= 7 }
-      payload.append(UInt8(n))
-      payload += string.utf8
-    }
+    let payload = field(1, endpoint) + field(2, ip)
     var last: ProbeResult?, count = 0
-    try await stream(session, "StartTailscalePing", payload) { reply in
+    try await stream(session, "StartTailscalePing", payload, timeout: 6) { reply in
       let ms = Double(bitPattern: reply.number(1))
       guard reply.text(6) == nil, ms.isFinite, ms >= 0 else { return true }
       let direct = reply.number(2) != 0 || reply.text(3) != nil
@@ -64,18 +110,17 @@ struct TailnetAPI: Equatable {
     return last
   }
 
-  private func stream(_ session: URLSession, _ method: String, _ payload: [UInt8] = [],
+  private func stream(_ session: URLSession, _ method: String, _ payload: Data = Data(), timeout: TimeInterval = 300,
     consume: (Message) async throws -> Bool) async throws {
     guard let secret else { throw Failure(localized("Could not read Keychain.")) }
     var request = URLRequest(url: URL(string: address.origin + "/daemon.StartedService/" + method)!)
     request.httpMethod = "POST"
-    request.timeoutInterval = payload.isEmpty ? 300 : 6
+    request.timeoutInterval = timeout
     request.setValue("application/grpc-web+proto", forHTTPHeaderField: "Content-Type")
     request.setValue("1", forHTTPHeaderField: "X-Grpc-Web")
     if !secret.isEmpty { request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization") }
     guard payload.count <= 65535 else { throw URLError(.dataLengthExceedsMaximum) }
-    var length = UInt32(payload.count).bigEndian
-    request.httpBody = Data([0]) + withUnsafeBytes(of: &length) { Data($0) } + payload
+    request.httpBody = frame(payload)
     let (bytes, response) = try await session.bytes(for: request, delegate: SocketObserver.shared)
     defer { bytes.task.cancel() }
     let http = response as? HTTPURLResponse
@@ -102,9 +147,7 @@ struct TailnetAPI: Equatable {
         frame.append(byte)
       }
       if flag == 128 {
-        let status = String(decoding: frame, as: UTF8.self).lowercased().split(whereSeparator: \.isNewline)
-        if status.contains("grpc-status: 16") { throw denied }
-        guard status.contains("grpc-status: 0") else { throw URLError(.badServerResponse) }
+        guard try finalStatus(frame) else { throw URLError(.badServerResponse) }
         return
       }
       if try await consume(Message(frame[...])) { return }
@@ -113,7 +156,31 @@ struct TailnetAPI: Equatable {
   }
 }
 
-// Decode only the wire types in the status and ping messages. Nested fields share the frame buffer.
+private func varint(_ value: Int) -> Data {
+  var n = value, data = Data()
+  while n >= 128 { data.append(UInt8(n & 127) | 128); n >>= 7 }
+  data.append(UInt8(n))
+  return data
+}
+private func field(_ key: UInt8, _ bytes: Data) -> Data {
+  Data([key * 8 + 2]) + varint(bytes.count) + bytes
+}
+private func field(_ key: UInt8, _ text: String) -> Data { field(key, Data(text.utf8)) }
+private func frame(_ bytes: Data) -> Data {
+  var length = UInt32(bytes.count).bigEndian
+  return Data([0]) + withUnsafeBytes(of: &length) { Data($0) } + bytes
+}
+private func finalStatus(_ bytes: [UInt8]) throws -> Bool {
+  let lines = String(decoding: bytes, as: UTF8.self).lowercased().split(whereSeparator: \.isNewline)
+  guard let status = lines.first(where: { $0.hasPrefix("grpc-status:") }) else { return false }
+  switch status.dropFirst(12).trimmingCharacters(in: .whitespaces) {
+  case "0": return true
+  case "16": throw Failure(localized("Check the sing-box API secret"))
+  default: throw URLError(.badServerResponse)
+  }
+}
+
+// Nested fields share the frame buffer.
 private struct Message {
   var bytes = [Int: [ArraySlice<UInt8>]]()
   private var values = [Int: UInt64]()
@@ -128,7 +195,7 @@ private struct Message {
     return PeerInfo(HostName: text(1), DNSName: text(2), TailscaleIPs: ips, PrimaryRoutes: nil,
       Online: number(5) != 0, ID: text(12),
       LastSeen: seen > 0 && seen < 253402300800 ? Date(timeIntervalSince1970: Double(seen)).ISO8601Format() : nil,
-      OS: text(3))
+      OS: text(3), canReceiveFiles: number(17) != 0)
   }
   init(_ input: ArraySlice<UInt8>) throws {
     var data = input
@@ -149,7 +216,7 @@ private struct Message {
       switch field & 7 {
       case 0:
         let value = try varint()
-        if key <= 16 { values[key] = value }
+        if key <= 17 { values[key] = value }
       case 1, 5:
         let count = field & 7 == 1 ? 8 : 4
         guard data.count >= count else { throw invalid }
@@ -158,12 +225,155 @@ private struct Message {
       case 2:
         let length = try varint()
         guard length <= data.count else { throw invalid }
-        if key <= 12 && length > 0 {
+        if key <= 12 {
           guard bytes[key, default: []].count < 65536 else { throw invalid }
           bytes[key, default: []].append(data.prefix(Int(length)))
         }
         data = data.dropFirst(Int(length))
       default: throw invalid
+      }
+    }
+  }
+}
+
+extension TailnetAPI {
+  func inbox(_ session: URLSession, receive: @MainActor ([InboxFile]) -> Void) async throws {
+    try await stream(session, "SubscribeTaildropInbox", field(1, tag)) { reply in
+      guard reply.text(1) == tag else { throw Failure(localized("Tailscale endpoint not found")) }
+      var files = [InboxFile]()
+      for key in [3, 2] {
+        for bytes in reply.bytes[key, default: []] {
+          let item = try Message(bytes)
+          guard let name = item.text(1), name != ".", name != "..", !name.contains("/"),
+            name.rangeOfCharacter(from: .controlCharacters) == nil else { throw URLError(.badServerResponse) }
+          let receiving = key == 3
+          files.append(InboxFile(name: name, size: Int64(bitPattern: item.number(2)),
+            sender: item.text(receiving ? 5 : 3), modified: receiving ? 0 : item.number(4),
+            received: receiving ? Int64(clamping: item.number(3)) : nil))
+        }
+      }
+      await receive(files)
+      return false
+    }
+  }
+
+  func markRead(_ session: URLSession) async throws {
+    try await stream(session, "MarkTaildropInboxRead", field(1, tag), timeout: 10) { _ in false }
+  }
+
+  func delete(_ session: URLSession, file: InboxFile) async throws {
+    try await stream(session, "DeleteTaildropFile", field(1, tag) + field(2, file.name), timeout: 10) { _ in false }
+  }
+
+  func download(_ session: URLSession, file: InboxFile, to target: SaveTarget,
+    progress: @MainActor (Double) -> Void) async throws -> URL {
+    // Keep a partial download private and on the same volume as the chosen destination.
+    let temp = target.directory.appendingPathComponent(".hopiris-" + UUID().uuidString)
+    let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? FileManager.default.removeItem(at: temp) }
+    var header = false, written: Int64 = 0, last = 0.0
+    try await stream(session, "DownloadTaildropFile", field(1, tag) + field(2, file.name)) { reply in
+      if !header {
+        guard reply.number(1) == file.size, reply.bytes[2] == nil else { throw URLError(.badServerResponse) }
+        header = true
+      } else {
+        guard let bytes = reply.bytes[2]?.last, bytes.count <= file.size - written else { throw URLError(.badServerResponse) }
+        try output.write(contentsOf: Data(bytes))
+        written += Int64(bytes.count)
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - last > 0.15 && file.size > 0 {
+          last = now
+          await progress(Double(written) / Double(file.size))
+        }
+      }
+      return false
+    }
+    guard header && written == file.size else { throw URLError(.networkConnectionLost) }
+    try output.close()
+    try Task.checkCancellation()
+    return try target.commit(temp, name: file.name)
+  }
+
+  // SendTaildropFiles is bidirectional. Read the endpoint's progress while writing,
+  // and count a file only when the endpoint confirms it, not when our socket drains.
+  func send(_ session: URLSession, files: [URL], peer: String,
+    progress: @escaping @MainActor (Int, Double) -> Void) async throws {
+    guard let secret, secret.rangeOfCharacter(from: .controlCharacters) == nil else {
+      throw Failure(localized("Check the sing-box API secret"))
+    }
+    guard !files.isEmpty, !peer.isEmpty else { throw URLError(.badURL) }
+    var start = field(1, tag) + field(2, peer)
+    let sizes = try files.map { url -> Int in
+      let size = try transferFileSize(url)
+      start += field(3, field(1, url.lastPathComponent) + Data([16]) + varint(size))
+      return size
+    }
+    guard start.count < 4 * 1024 * 1024 - 16 else { throw URLError(.dataLengthExceedsMaximum) }
+    let url = URL(string: "ws" + address.origin.dropFirst(4) + "/daemon.StartedService/SendTaildropFiles")!
+    let socket = session.webSocketTask(with: url, protocols: ["grpc-websockets"])
+    socket.delegate = SocketObserver.shared
+    socket.resume()
+    defer { socket.cancel() }
+    try await withTaskCancellationHandler {
+      var metadata = "Content-Type: application/grpc-web+proto\r\n"
+      if !secret.isEmpty { metadata += "Authorization: Bearer " + secret + "\r\n" }
+      try await socket.send(.data(Data(metadata.utf8)))
+      try await socket.send(.data(Data([0]) + frame(field(1, start))))
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask {
+          for url in files {
+            try Task.checkCancellation()
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            while let chunk = try file.read(upToCount: 16 * 1024 - 64), !chunk.isEmpty {
+              try Task.checkCancellation()
+              try await socket.send(.data(Data([0]) + frame(field(2, field(1, chunk)))))
+            }
+            try await socket.send(.data(Data([0]) + frame(field(3, Data()))))
+          }
+          try await socket.send(.data(Data([1])))
+        }
+        group.addTask { try await readProgress(socket, sizes: sizes, progress: progress) }
+        do { while try await group.next() != nil {} }
+        catch { socket.cancel(); throw error }
+      }
+    } onCancel: { socket.cancel() }
+  }
+
+  private func readProgress(_ socket: URLSessionWebSocketTask, sizes: [Int],
+    progress: @MainActor (Int, Double) -> Void) async throws {
+    var pending = Data(), completed = 0, sent = 0.0
+    let total = sizes.reduce(0.0) { $0 + Double($1) }
+    while true {
+      guard case .data(let data) = try await socket.receive() else { throw URLError(.badServerResponse) }
+      pending.append(data)
+      // gRPC can split the prefix and body across WebSocket messages.
+      while pending.count >= 5 {
+        let flag = pending.first!, size = pending.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        guard (flag == 0 || flag == 128), size <= 4 * 1024 * 1024 else { throw URLError(.badServerResponse) }
+        if pending.count < 5 + size { break }
+        let payload = Array(pending.dropFirst(5).prefix(size))
+        pending.removeFirst(5 + size)
+        if flag == 128 {
+          if try finalStatus(payload) {
+            guard completed == sizes.count else { throw URLError(.networkConnectionLost) }
+            return
+          }
+          continue
+        }
+        guard let bytes = try Message(payload[...]).bytes[1]?.last else { continue } // byte acknowledgement
+        let update = try Message(bytes)
+        guard completed < sizes.count, update.number(1) == completed, update.number(2) <= sizes[completed]
+        else { throw URLError(.badServerResponse) }
+        let current = sent + Double(update.number(2))
+        if update.number(3) != 0 {
+          guard update.number(2) == sizes[completed] else { throw URLError(.badServerResponse) }
+          completed += 1
+          sent = current
+        }
+        await progress(completed, total > 0 ? current / total : Double(completed) / Double(sizes.count))
       }
     }
   }

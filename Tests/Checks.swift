@@ -10,6 +10,7 @@ private final class TestKeys: ControllerKeys {
 private final class ControllerFixture: URLProtocol {
   private static var mode = CommandLine.arguments.contains("--global") ? "Global" : CommandLine.arguments.contains("--direct") ? "Direct" : "Rule"
   private static var choice = "Auto"
+  private static var failFirstDownload = true
   private static let lock = NSLock()
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -47,13 +48,43 @@ private final class ControllerFixture: URLProtocol {
       if url.lastPathComponent == "SubscribeTailscaleStatus" {
         precondition(body == Data(repeating: 0, count: 5))
         let device = field(1, Array("router".utf8)) + field(4, Array("100.64.0.2".utf8))
-        let peer = device + field(12, Array("node".utf8)) + [40, 1, 72, 123, 80, 11]
+        let peer = device + field(12, Array("node".utf8)) + [40, 1, 72, 123, 80, 11, 136, 1, 1]
         let offline = field(1, Array("phone".utf8)) + field(12, Array("mobile".utf8))
         let local = field(1, Array("box".utf8)) + field(4, Array("100.64.0.1".utf8))
         let state = field(2, Array("Running".utf8))
         let group = field(8, field(5, peer) + field(5, offline))
         let endpoint = field(1, Array("ts".utf8)) + state + field(7, local) + group
-        send(field(1, field(1, Array("other".utf8)) + state) + field(1, endpoint))
+        send(field(1, field(1, Array("other".utf8)) + state) + field(1, endpoint + [88, 1, 96, 1, 112, 1]))
+      } else if url.lastPathComponent.contains("Taildrop") {
+        let tag = field(1, Array("ts".utf8))
+        precondition(body.dropFirst(5).starts(with: tag))
+        switch url.lastPathComponent {
+        case "SubscribeTaildropInbox":
+          let ready = ["文件.txt", "批次.csv", "报告.pdf"].flatMap { filename -> [UInt8] in
+            field(2, field(1, Array(filename.utf8)) + [16, 3] + field(3, Array("router".utf8)))
+          }
+          for progress: UInt8 in [1, 4] {
+            let receiving = field(3, field(1, Array("partial".utf8)) + [16, 10, 24, progress])
+            send(tag + ready + receiving)
+          }
+          return
+        case "MarkTaildropInboxRead": send([])
+        case "DownloadTaildropFile":
+          let requested = String(decoding: body.dropFirst(5 + tag.count + 2), as: UTF8.self)
+          send([8, 3])
+          send(field(2, [0, 128, 255]))
+          if requested == "cancel" { return }
+          if requested == "truncated" || (requested == "批次.csv" && Self.failFirstDownload) {
+            if requested == "批次.csv" { Self.failFirstDownload = false }
+            client?.urlProtocolDidFinishLoading(self)
+            return
+          }
+          precondition(["文件.txt", "批次.csv", "报告.pdf"].contains(requested))
+        default: preconditionFailure()
+        }
+        let status = Array("Grpc-Status: 0\r\n".utf8)
+        client?.urlProtocol(self, didLoad: Data([128, 0, 0, 0, UInt8(status.count)] + status))
+        client?.urlProtocolDidFinishLoading(self)
       } else {
         precondition(url.lastPathComponent == "StartTailscalePing")
         let query = field(1, Array("ts".utf8)) + field(2, Array("100.64.0.2".utf8))
@@ -157,14 +188,44 @@ private final class ControllerFixture: URLProtocol {
             echo 'pong from router (100.64.0.2) via \(args.contains("--derp") ? "DERP(hkg)" : "192.0.2.1:41641") in 4ms'
             exit 0
           fi
+          if [ "$1" = debug ]; then
+            [ "$2" = "--file=get" ] || exit 1
+            cat "$(dirname "$0")/waiting.json"
+            exit $?
+          fi
+          if [ "$1" = file ]; then
+            echo "$*" >> "$(dirname "$0")/files"
+            case "$2" in
+              cp) [ "$4" = "100.64.0.2:" ] && [ ! -f "$(dirname "$0")/pause" -o "$3" = "$0" ] ;;
+              get)
+                [ "$3" = "--verbose" ] && [ "$4" = "--conflict=rename" ] || exit 1
+                echo null > "$(dirname "$0")/waiting.json"
+                if [ -f "$5/报告 as PDF.pdf" ]; then
+                  echo 'warning: version mismatch' >&2
+                  printf x > "$5/报告 as PDF (1).pdf"
+                  echo "wrote 报告 as PDF.pdf as $5/报告 as PDF (1).pdf (1 bytes)"
+                  if [ -f "$5/batch" ]; then
+                    printf xx > "$5/notes.txt"
+                    echo "wrote notes.txt as $5/notes.txt (2 bytes)"
+                    echo 'moved 2/2 files'
+                  else
+                    echo 'moved 1/1 files'
+                  fi
+                else
+                  echo 'moved 0/0 files'
+                fi ;;
+            esac
+            exit $?
+          fi
           cat "$(dirname "$0")/status.json"
           exit \(state == "Running" ? 0 : 1)
           """
         let status = #"""
           {"BackendState":"\#(state)","Self":{"HostName":"Studio Mac","OS":"macOS","TailscaleIPs":["100.64.0.1"],"DNSName":"studio.example.ts.net."},
-           "Peer":{"remote":{"HostName":"router","OS":"linux","Online":true,"TailscaleIPs":["100.64.0.2"],"DNSName":"router.example.ts.net.","PrimaryRoutes":["192.168.0.0/24"]},
-                   "mobile":{"HostName":"iPhone","OS":"iOS","Online":true,"TailscaleIPs":["100.64.0.3"],"DNSName":"iphone.example.ts.net."},
-                   "phone":{"HostName":"sleeping-phone","Online":false,"LastSeen":"2026-12-04T09:00:00Z"}}}
+           "Peer":{"remote":{"HostName":"router","OS":"linux","Online":true,"TaildropTarget":1,"TailscaleIPs":["100.64.0.2"],"DNSName":"router.example.ts.net.","PrimaryRoutes":["192.168.0.0/24"]},
+                   "mobile":{"HostName":"iPhone","OS":"iOS","Online":true,"TaildropTarget":9,"TailscaleIPs":["100.64.0.3"],"DNSName":"iphone.example.ts.net."},
+                   "phone":{"HostName":"sleeping-phone","Online":false,"TaildropTarget":1,"LastSeen":"2026-12-04T09:00:00Z"},
+                   "laptop":{"HostName":"sleeping-laptop","Online":false,"LastSeen":"2026-12-03T09:00:00Z"}}}
           """#
         try status.write(to: statusFile, atomically: true, encoding: .utf8)
         try fixture.write(to: executable, atomically: true, encoding: .utf8)
@@ -211,6 +272,14 @@ private final class ControllerFixture: URLProtocol {
         func labels(_ root: NSView) -> [String] {
           guard !root.isHidden else { return [] }
           return [(root as? NSTextField)?.stringValue].compactMap { $0 } + root.subviews.flatMap(labels)
+        }
+        var completed: Bool {
+          if case .finished = monitor.transfer?.phase { return true }
+          return false
+        }
+        func waitForTransfer() async throws {
+          for _ in 0..<200 where monitor.transfer?.running == true { try await Task.sleep(nanoseconds: 10_000_000) }
+          precondition(monitor.transfer?.running != true)
         }
         let installed = tailState != "missing"
         precondition(!FileManager.default.fileExists(atPath: calls.path))
@@ -279,22 +348,105 @@ private final class ControllerFixture: URLProtocol {
             findButton(panel.view) { $0.accessibilityLabel() == title }
           }
           let size = panel.preferredContentSize
+          guard let source = monitor.taildrop, case .tailscale = source else { preconditionFailure() }
+          func checkAction(_ key: String) {
+            panel.view.layoutSubtreeIfNeeded()
+            let action = button(localized(key))!
+            precondition(action.bounds.width >= action.intrinsicContentSize.width - 1)
+          }
+          checkAction("Receive Files…")
+          checkAction("Send")
+          precondition(peerButton(localized("Send to %@", "router")) != nil)
+          precondition(peerButton(localized("Send to %@", "iPhone")) == nil && monitor.sendTarget("phone") == nil)
           precondition(labels(panel.view).contains(localized("%ld online", 2)))
-          precondition(labels(panel.view).contains("router.example.ts.net") && !labels(panel.view).contains("iphone.example.ts.net"))
+          precondition(labels(panel.view).contains("router.example.ts.net") && labels(panel.view).contains("iphone.example.ts.net"))
           let route = args.contains("--derp") ? "DERP · HKG" : localized("Direct")
           precondition(button(route + " · 4 ms") != nil && button(localized("Probe")) != nil)
-          precondition(button("ssh")?.toolTip == localized("Copy") + " ssh 100.64.0.2")
+          precondition(button("SSH")?.toolTip == localized("Copy") + " ssh 100.64.0.2")
+          precondition(button("100.64.0.2")?.toolTip == localized("Copy") + " 100.64.0.2")
           precondition(findButton(panel.view) { $0.toolTip == localized("Copy") + " studio.example.ts.net" } != nil)
           peerButton("iPhone")!.performClick(nil)
           precondition(monitor.peerID == "mobile" && labels(panel.view).contains("iphone.example.ts.net"))
-          precondition(!labels(panel.view).contains("router.example.ts.net") && panel.preferredContentSize == size)
-          let offline = button(localized("Offline devices (%ld)", 1))!
+          precondition(labels(panel.view).contains("router.example.ts.net") && panel.preferredContentSize == size)
+          let onlineList = peerButton("router")!.superview!.superview as! NSStackView
+          let offline = button(localized("Offline devices (%ld)", 2))!
           offline.performClick(nil)
+          panel.view.layoutSubtreeIfNeeded()
           let offlineCard = peerButton("sleeping-phone")!.superview!
+          let laptop = peerButton("sleeping-laptop")!.superview!
+          let gap = max(laptop.frame.minY, offlineCard.frame.minY) - min(laptop.frame.maxY, offlineCard.frame.maxY)
+          precondition(gap > 0 && abs(gap - onlineList.spacing) < 0.5, "Peer cards should have consistent spacing")
           offline.performClick(nil)
           precondition(offlineCard.superview == nil && peerButton("sleeping-phone") == nil, "Collapsed offline cards must be removed from the list")
-          let onlineList = peerButton("router")!.superview!.superview as! NSStackView
+          let pause = directory.appendingPathComponent("pause")
+          try Data().write(to: pause)
+          monitor.startTransfer(.send([executable, statusFile], peer: "remote", name: "router"), via: source)
+          precondition(button(localized("Receive Files…"))?.isEnabled == false && monitor.transfer?.progress == nil)
+          try await waitForTransfer()
+          precondition(monitor.transfer?.error != nil && monitor.transfer?.completed == 1)
+          try FileManager.default.removeItem(at: pause)
+          button(localized("Retry"))!.performClick(nil)
+          try await waitForTransfer()
+          let sent = localized("Sent to %@", "router")
+          precondition(completed && labels(panel.view).filter { $0 == sent }.count == 1)
+          panel.view.layoutSubtreeIfNeeded()
+          func checkLabel(_ view: NSView) {
+            if let label = view as? NSTextField, label.stringValue == sent {
+              precondition(label.bounds.width >= label.intrinsicContentSize.width - 1, "The destination must fit beside the completion time")
+            }
+            view.subviews.forEach(checkLabel)
+          }
+          checkLabel(panel.view)
+          precondition(labels(peerButton("router")!.superview!).contains(sent))
+          precondition(labels(panel.view).contains("· " + localized("%ld files", 2)) && monitor.transfer?.completed == 2)
+          button(localized("Connections"))!.performClick(nil)
+          precondition(labels(panel.view).contains(sent))
+          let waiting = directory.appendingPathComponent("waiting.json")
+          try #"[{"Name":"报告.pdf","Size":1},{"Name":"notes.txt","Size":2}]"#.write(to: waiting, atomically: true, encoding: .utf8)
+          button("Tailnet")!.performClick(nil)
+          for _ in 0..<100 where monitor.peers.inbox?.waiting != 2 { try await Task.sleep(nanoseconds: 20_000_000) }
+          let receive = localized("Receive Files…")
+          precondition(button(receive + " · 2") != nil)
+          monitor.startTransfer(.receiveAll(directory), via: source)
+          try await waitForTransfer()
+          let log = try String(contentsOf: directory.appendingPathComponent("files"), encoding: .utf8)
+          precondition(log.split(separator: "\n").count == 4 && log.components(separatedBy: executable.path).count == 2)
+          precondition(completed && labels(panel.view).contains(localized("Inbox is empty")))
+          for _ in 0..<100 where monitor.peers.inbox?.waiting != 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+          precondition(monitor.peers.inbox?.waiting == 0 && button(receive) == nil && button(receive + " · 2") == nil)
+          precondition(button(localized("Send")) != nil)
+          try #"[{"Name":"报告 as PDF.pdf","Size":1}]"#.write(to: waiting, atomically: true, encoding: .utf8)
+          for _ in 0..<220 where monitor.peers.inbox?.waiting != 1 { try await Task.sleep(nanoseconds: 20_000_000) }
+          precondition(button(receive + " · 1") != nil)
+          print("Verified standalone pending count, empty inbox and rediscovery on arrival")
+          precondition(!labels(panel.view).contains(sent))
+          findButton(panel.view) { $0.toolTip == localized("Dismiss") }!.performClick(nil)
+          precondition(monitor.transfer == nil && !labels(panel.view).contains(localized("Inbox is empty")))
+          precondition(button(localized("Finder")) == nil)
+          let folder = directory.appendingPathComponent("收件 as received", isDirectory: true)
+          try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+          let original = folder.appendingPathComponent("报告 as PDF.pdf")
+          let copy = folder.appendingPathComponent("报告 as PDF (1).pdf")
+          try Data().write(to: original)
+          monitor.startTransfer(.receiveAll(folder), via: source)
+          try await waitForTransfer()
+          precondition(completed && monitor.transfer?.savedURLs == [copy])
+          precondition(labels(panel.view).contains("· " + copy.lastPathComponent))
+          for _ in 0..<100 where monitor.peers.inbox?.waiting != 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+          precondition(monitor.peers.inbox?.waiting == 0 && button(receive + " · 1") == nil)
+          precondition(button(localized("Finder"))?.toolTip == copy.path)
           button(localized("Overview"))!.performClick(nil)
+          precondition(button(localized("Finder"))?.toolTip == copy.path)
+          try Data().write(to: folder.appendingPathComponent("batch"))
+          try FileManager.default.removeItem(at: copy)
+          monitor.startTransfer(.receiveAll(folder), via: source)
+          try await waitForTransfer()
+          let batch = [copy, folder.appendingPathComponent("notes.txt")]
+          precondition(completed && monitor.transfer?.savedURLs == batch)
+          precondition(button(localized("Finder"))?.toolTip == batch.map(\.path).joined(separator: "\n"))
+          monitor.dismissTransfer()
+          precondition(button(localized("Finder")) == nil)
+          print("Verified Finder selection for received files, including renamed copies and batches")
           try #"{"BackendState":"Running","Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
           for _ in 0..<100 where monitor.peerID != nil { try await Task.sleep(nanoseconds: 50_000_000) }
           precondition(monitor.peerID == nil && monitor.probes.isEmpty && labels(panel.view).contains(localized("No peers")), "Removing the last peer must clear its probe and update the card")
@@ -382,8 +534,95 @@ private final class ControllerFixture: URLProtocol {
           let result = monitor.probes["node"]?.result
           precondition(result?.latency == "4 ms" && result?.displayRoute == (args.contains("--derp") ? "DERP · HKG" : localized("Direct")))
           precondition(labels(panel.view).contains("router") && labels(panel.view).contains("box"))
+          let api = monitor.taildrop!
+          precondition(api.api?.tag == "ts" && monitor.peers.inbox?.unread == 1 && button(localized("Receive Files…")) == nil)
+          let send = button(localized("Send"))!
+          panel.view.layoutSubtreeIfNeeded()
+          let center = send.convert(NSPoint(x: send.bounds.midX, y: send.bounds.midY), to: panel.view.superview)
+          precondition(panel.view.hitTest(center) === send)
+          button(localized("Offline devices (%ld)", 1))!.performClick(nil)
+          precondition(findButton(panel.view) { $0.accessibilityLabel() == localized("Send to %@", "phone") } == nil)
+          let inbox = findButton(panel.view) { $0.accessibilityLabel() == localized("Taildrop inbox") }!
+          defaults.set(directory, forKey: "taildropSaveFolder")
+          inbox.performClick(nil)
+          for _ in 0..<100 where !labels(panel.view).contains(localized("Receiving") + " 40%") {
+            try await Task.sleep(nanoseconds: 10_000_000)
+          }
+          precondition(labels(panel.view).contains("文件.txt") && labels(panel.view).contains(localized("Receiving") + " 40%"))
+          precondition(button(localized("Save to Mac")) != nil && button(localized("Send")) == nil)
+          precondition(button(localized("Save As")) != nil && button(localized("Save All")) != nil)
+          let dest = directory.appendingPathComponent("renamed.txt")
+          let original = Data([42])
+          try original.write(to: dest)
+          let saved = localized("Saved to %@", directory.lastPathComponent)
+          func save(_ name: String) {
+            let file = InboxFile(name: name, size: 3, sender: "router", modified: 0, received: nil)
+            monitor.startTransfer(.save([file], to: .file(dest)), via: api)
+            precondition(monitor.transfer?.running == true)
+          }
+          save("truncated")
+          try await waitForTransfer()
+          precondition(monitor.transfer?.error != nil && (try? Data(contentsOf: dest)) == original)
+          precondition(button(localized("Retry")) != nil && !labels(panel.view).contains(saved))
+          save("cancel")
+          for _ in 0..<100 where monitor.transfer?.fraction == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
+          precondition(monitor.transfer?.running == true)
+          findButton(panel.view) { $0.toolTip == localized("Cancel transfer") }!.performClick(nil)
+          precondition(monitor.transfer == nil && (try? Data(contentsOf: dest)) == original)
+          precondition(!labels(panel.view).contains(saved))
+          save("文件.txt")
+          try await waitForTransfer()
+          panel.refresh()
+          panel.view.layoutSubtreeIfNeeded()
+          let saveAs = button(localized("Save As"))!
+          precondition(completed && saveAs.isEnabled && saveAs.bounds.width >= saveAs.intrinsicContentSize.width - 1)
+          let stored = localized("Saved")
+          precondition(labels(panel.view).filter { $0 == stored }.count == 1 && !labels(panel.view).contains(saved))
+          precondition(button(localized("Finder"))?.toolTip == dest.path)
+          // A partial batch must skip the copy previously saved as renamed.txt, leave
+          // in-progress arrivals alone, keep both colliding names and retry only failures.
+          let existing = directory.appendingPathComponent("报告.pdf")
+          let copy = directory.appendingPathComponent("报告 2.pdf")
+          try original.write(to: existing)
+          button(localized("Save All"))!.performClick(nil)
+          try await waitForTransfer()
+          precondition(monitor.transfer?.completed == 1 && monitor.transfer?.currentFile?.name == "批次.csv")
+          precondition((try? Data(contentsOf: existing)) == original && (try? Data(contentsOf: copy)) == Data([0, 128, 255]))
+          precondition(labels(panel.view).contains(localized("%ld unsaved", 1)))
+          precondition(findButton(panel.view) { $0.toolTip == copy.path } != nil)
+          button(localized("Retry"))!.performClick(nil)
+          try await waitForTransfer()
+          precondition(completed && monitor.transfer?.completed == 1)
+          precondition(button(localized("Save to Mac")) == nil && button(localized("Save All")) == nil)
+          precondition(labels(panel.view).filter { $0 == stored }.count == 3 && monitor.savedFiles.count == 3)
+          precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("文件.txt").path))
+          precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("报告 3.pdf").path))
+          precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("partial").path))
+          print("Verified Save All, collision handling, Finder paths, partial failure and isolated retry")
+          button(localized("Connections"))!.performClick(nil)
+          precondition(labels(panel.view).contains(saved))
+          precondition(button(localized("Finder"))?.toolTip == directory.appendingPathComponent("批次.csv").path)
+          try original.write(to: dest)
+          save("文件.txt")
+          monitor.onChange = { [weak monitor] in if monitor?.open == true { panel.refresh($0) } }
           monitor.setOpen(false)
+          panel.resetNavigation()
+          try await waitForTransfer()
+          precondition(completed && (try? Data(contentsOf: dest)) == Data([0, 128, 255]))
           precondition(monitor.peers.items.isEmpty && !monitor.mergePeers && monitor.probingPeer == nil)
+          monitor.setOpen(true)
+          panel.prepareToShow(availableHeight: 800)
+          precondition(labels(panel.view).filter { $0 == saved }.count == 1)
+          monitor.setOpen(false)
+          panel.resetNavigation()
+          monitor.setOpen(true)
+          panel.prepareToShow(availableHeight: 800)
+          precondition(labels(panel.view).filter { $0 == saved }.count == 1)
+          findButton(panel.view) { $0.toolTip == localized("Dismiss") }!.performClick(nil)
+          precondition(!labels(panel.view).contains(saved))
+          let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+          precondition(!names.contains { $0.hasPrefix(".hopiris-") })
+          print("Verified Taildrop failure, cancellation, one result after navigation, reopening and dismissal")
           precondition(!FileManager.default.fileExists(atPath: calls.path))
           print("Verified built-in Tailnet, tag selection, isolated credentials and", result!.displayRoute)
         }

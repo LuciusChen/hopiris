@@ -14,6 +14,7 @@ private struct MenuBarGraphic: Equatable {
   private static let mark = Bundle.main.image(forResource: "MenuIcon")
   let up: Reading?, down: Reading?, estimated: Bool, iconOnly: Bool, direct: Bool
   var node: String?, dimIdle = true
+  var progress: Double?
 
   func image() -> NSImage {
     let nodeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -26,6 +27,12 @@ private struct MenuBarGraphic: Equatable {
       if direct && up != nil {
         NSColor.black.setFill()
         NSBezierPath(ovalIn: .init(x: 15, y: 2, width: 2.5, height: 2.5)).fill()
+      }
+      if let progress {
+        NSColor.black.withAlphaComponent(0.25).setFill()
+        NSRect(x: 1, y: 0, width: 16, height: 1.5).fill()
+        NSColor.black.setFill()
+        NSRect(x: 1, y: 0, width: max(1, (16 * progress).rounded()), height: 1.5).fill()
       }
       guard !iconOnly else { return true }
       if let node {
@@ -156,7 +163,8 @@ private enum AppBuild {
       estimated: includePeers,
       iconOnly: style == "icon" || style == "dual" && monitor.defaults.bool(forKey: "hideIdle") && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
       direct: monitor.config?.mode?.lowercased() == "direct", node: node,
-      dimIdle: monitor.defaults.bool(forKey: "dimIdle"))
+      dimIdle: monitor.defaults.bool(forKey: "dimIdle"),
+      progress: monitor.transfer?.progress)
     if next != graphic {
       item.button?.image = next.image()
       graphic = next
@@ -171,6 +179,7 @@ private enum AppBuild {
     let status =
       (monitor.controller.isLocal ? "" : monitor.controller.origin + " · ") + readings + " · " + monitor.apiStatus
       + (includePeers ? " · Tailscale " + monitor.peerStatus : "")
+      + (next.progress.map { " · Taildrop \(Int($0 * 100))%" } ?? "")
     item.button?.toolTip = status
     item.button?.setAccessibilityLabel(status)
   }
@@ -204,9 +213,10 @@ private enum AppBuild {
     popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
     if let window = panel.view.window, window.canBecomeKey { window.makeKey() }
   }
+  func popoverShouldClose(_ popover: NSPopover) -> Bool { !panel.showingDialog }
   func popoverWillShow(_ notification: Notification) {
     escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      if let self, event.keyCode == 53, self.popover.isShown, self.panel.handleEscape() { return nil }
+      if let self, event.keyCode == 53, !self.panel.showingDialog, self.popover.isShown, self.panel.handleEscape() { return nil }
       return event
     }
     // An accessory app can show its panel while another application is still active.

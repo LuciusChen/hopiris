@@ -32,11 +32,19 @@ Hopiris connects to one Clash API controller at a time. Secrets are stored in Ke
 
 If connections show destinations but no app names, check whether sing-box is collecting process information. On macOS, setting `route.find_process` to `true` enables process lookup even without process-based rules. [sing-box route options](https://sing-box.sagernet.org/configuration/route/#find_process)
 
+### Transferring files with Taildrop
+
+On **Tailnet**, click **Send** beside an eligible online device or drop files on its card and confirm. The device card shows progress and the latest result. Transfers continue with the panel closed. Reopen it to see the same receipt in Overview. Click × to cancel an active transfer or dismiss the result. Retrying a batch skips files already confirmed as sent.
+
+With **standalone Tailscale**, **Receive Files…** shows the waiting count beside this Mac. The button hides when the inbox is empty and stays available if the count cannot be read. Choose a folder and confirm **Receive All** to move completed files out of the inbox. Tailscale renames incoming files if necessary. Click **Finder** on the receipt to select the files just saved.
+
 ### Built-in Tailscale endpoint
 
 If sing-box 1.14+ already joins your tailnet through a `tailscale` endpoint, Hopiris can read its peers without a separate Tailscale client or local CLI. Keep the Clash API enabled. Add a [sing-box API service](https://sing-box.sagernet.org/configuration/service/api/) to the same instance’s `services` array with its own port and secret. [Local configuration example](README.zh-CN.md#使用-sing-box-内置的-tailnet)
 
 In **Settings → Tailnet source**, choose **sing-box**, enter the API service address and its `secret`, then click **Save**. Keep the Tailscale `auth_key` in sing-box. If you have multiple Tailscale endpoints, enter the desired `tag`. Hopiris stores this API secret separately in Keychain, subscribes only while the panel is open, and probes from the selected endpoint. Peer traffic is never added to the menu bar total in this mode. The API does not report subnet routes.
+
+When the endpoint supports **Taildrop**, outgoing files pass through that endpoint. Open **Inbox** and choose a destination at the top (Downloads by default). **Save to Mac** saves directly there. **Save All** skips unfinished files and copies already saved during this session. Both keep existing files on a name conflict. Choose **Save As** to rename a file or change its location. Hover over **Saved** to see the path, or click **Finder** to reveal the latest copy. Originals stay in the inbox until you confirm deletion.
 
 ## In the menu bar
 
