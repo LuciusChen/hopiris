@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 import ServiceManagement
 
-private enum Ink {
+enum Ink {
   static func pair(_ light: UInt32, _ dark: UInt32) -> NSColor {
     NSColor(name: nil) { appearance in
       let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
@@ -39,7 +39,7 @@ private enum Ink {
   f.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
   return f
 }
-@MainActor private func line(_ views: [NSView] = [], gap: CGFloat = 6) -> NSStackView {
+@MainActor func line(_ views: [NSView] = [], gap: CGFloat = 6) -> NSStackView {
   let s = NSStackView(views: views)
   s.orientation = .horizontal
   s.alignment = .centerY
@@ -47,23 +47,23 @@ private enum Ink {
   s.detachesHiddenViews = true
   return s
 }
-@MainActor private func column(_ spacing: CGFloat = 2) -> NSStackView {
+@MainActor func column(_ spacing: CGFloat = 2) -> NSStackView {
   let s = NSStackView()
   s.orientation = .vertical
   s.alignment = .leading
   s.spacing = spacing
   return s
 }
-@MainActor private func fill(_ view: NSView, in parent: NSStackView) {
+@MainActor func fill(_ view: NSView, in parent: NSStackView) {
   parent.addArrangedSubview(view)
   view.widthAnchor.constraint(equalTo: parent.widthAnchor).isActive = true
 }
-@MainActor private func space() -> NSView {
+@MainActor func space() -> NSView {
   let view = NSView()
   view.setContentHuggingPriority(.init(1), for: .horizontal)
   return view
 }
-@MainActor private func pin(_ child: NSView, to parent: NSView, x: CGFloat = 0, y: CGFloat = 0) {
+@MainActor func pin(_ child: NSView, to parent: NSView, x: CGFloat = 0, y: CGFloat = 0) {
   child.translatesAutoresizingMaskIntoConstraints = false
   parent.addSubview(child)
   NSLayoutConstraint.activate([
@@ -79,7 +79,7 @@ private enum Ink {
     v.removeFromSuperview()
   }
 }
-@MainActor private func symbol(_ name: String, _ size: CGFloat, color: NSColor = Ink.muted) -> NSImageView {
+@MainActor func symbol(_ name: String, _ size: CGFloat, color: NSColor = Ink.muted) -> NSImageView {
   let image = NSImageView()
   image.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
   image.symbolConfiguration = .init(pointSize: size, weight: .regular)
@@ -103,7 +103,7 @@ private final class PanelScrollView: NSScrollView {
   }
 }
 
-private class Surface: NSView {
+class Surface: NSView {
   var paint: NSColor { didSet { if paint != oldValue { needsDisplay = true } } }
   let radius: CGFloat
   init(_ paint: NSColor, _ radius: CGFloat = 0) {
@@ -118,7 +118,7 @@ private class Surface: NSView {
     NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
   }
 }
-private class FlatButton: NSButton {
+class FlatButton: NSButton {
   var run: (() -> Void)?
   var chosen = false { didSet { if chosen != oldValue { needsDisplay = true } } }
   var tracking: NSTrackingArea?, hovering = false
@@ -405,37 +405,7 @@ private final class Sparkline: NSView {
   }
 }
 
-// Copy controls stay separate from the card's selection target, including for keyboard users.
-@MainActor private final class AddressActions {
-  let ip = FlatButton("IP", symbol: "doc.on.doc"), dns = FlatButton("DNS"), ssh = FlatButton("SSH", symbol: "terminal")
-  lazy var view = line([ip, dns, ssh], gap: 4)
-  let copy: (String) -> Void
-  init(copy: @escaping (String) -> Void) {
-    self.copy = copy
-    ip.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
-    ip.imagePosition = .imageTrailing
-    ip.lineBreakMode = .byTruncatingMiddle
-    ip.symbolConfiguration = .init(pointSize: 9, weight: .regular)
-    ip.contentTintColor = Ink.tileText
-    ip.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    for b in [dns, ssh] {
-      b.font = .systemFont(ofSize: 10, weight: .semibold)
-      b.contentTintColor = Ink.tileText
-    }
-  }
-  func update(ip address: String?, dns name: String?, showSSH: Bool = false) {
-    ip.title = address ?? ""
-    let command = showSSH ? address.flatMap { isIPAddress($0) ? "ssh " + $0 : nil } : nil
-    for (button, value) in [(ip, address), (dns, name), (ssh, command)] {
-      button.isHidden = value?.isEmpty != false
-      button.toolTip = value.map { localized("Copy") + " " + $0 }
-      button.setAccessibilityLabel(button.toolTip)
-      button.run = value.map { value in { [copy] in copy(value) } }
-    }
-  }
-}
-
-private class InteractiveTile: NSView {
+class InteractiveTile: NSView {
   let button = FlatButton()
   var tone: NSColor? { didSet { if tone != oldValue { needsDisplay = true } } }
   var dim = false { didSet { if dim != oldValue { needsDisplay = true } } }
@@ -462,216 +432,6 @@ private class InteractiveTile: NSView {
     if dim { path.setLineDash([3, 2], count: 2, phase: 0) }
     path.lineWidth = 0.75
     path.stroke()
-  }
-}
-
-private final class FileButton: FlatButton {
-  let primary: Bool
-  init(_ key: String, symbol: String? = nil, primary: Bool = false, action: (() -> Void)? = nil) {
-    self.primary = primary
-    super.init(localized(key), symbol: symbol, action: action)
-    font = .systemFont(ofSize: 11.5, weight: .semibold)
-    imageHugsTitle = true
-    if primary { contentTintColor = .white }
-    setContentCompressionResistancePriority(.required, for: .horizontal)
-    setContentHuggingPriority(.required, for: .horizontal)
-  }
-  required init?(coder: NSCoder) { fatalError() }
-  override var intrinsicContentSize: NSSize {
-    let size = super.intrinsicContentSize
-    return NSSize(width: size.width + 10, height: max(26, size.height))
-  }
-  override func draw(_ dirtyRect: NSRect) {
-    let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-    (primary ? Ink.accent.withAlphaComponent(isEnabled ? 0.85 : 0.32)
-      : NSColor.labelColor.withAlphaComponent(0.06)).setFill()
-    shape.fill()
-    Ink.hair.setStroke()
-    shape.stroke()
-    super.draw(dirtyRect)
-  }
-}
-
-private final class FinderButton: FlatButton {
-  func setFiles(_ files: [URL]) {
-    isHidden = files.isEmpty
-    toolTip = files.isEmpty ? nil : files.map(\.path).joined(separator: "\n")
-    run = files.isEmpty ? nil : { NSWorkspace.shared.activateFileViewerSelecting(files) }
-  }
-}
-
-private final class InboxRow: Surface {
-  let file: InboxFile
-  let content = column(6)
-  let status = label("", size: 10.5, weight: .medium)
-  let save = FileButton("Save to Mac", primary: true), saveAs = FlatButton(localized("Save As"))
-  let reveal = FinderButton(localized("Finder"), symbol: "folder")
-  let remove = FlatButton(symbol: "trash", help: localized("Delete"))
-
-  init(_ file: InboxFile) {
-    self.file = file
-    super.init(Ink.tile, 11)
-    let title = label(file.name, size: 12.5, weight: .semibold)
-    title.maximumNumberOfLines = 0
-    title.cell?.usesSingleLineMode = false
-    title.lineBreakMode = .byCharWrapping
-    title.toolTip = file.name
-    title.setContentHuggingPriority(.init(1), for: .horizontal)
-    let style: (String, NSColor)
-    switch (file.name as NSString).pathExtension.lowercased() {
-    case "csv", "tsv", "xls", "xlsx", "numbers": style = ("tablecells", Ink.green)
-    case "png", "gif", "jpg", "jpeg", "heic", "webp": style = ("photo", Ink.purple)
-    case "txt", "md", "pdf", "doc", "docx", "pages": style = ("doc.text", Ink.accent)
-    case "zip", "gz", "tar", "7z": style = ("doc.zipper", Ink.warning)
-    default: style = ("doc", Ink.purple)
-    }
-    let icon = Surface(style.1.withAlphaComponent(0.13), 6)
-    pin(symbol(style.0, 14, color: style.1), to: icon, x: 6, y: 4)
-    icon.heightAnchor.constraint(equalToConstant: 28).isActive = true
-    remove.contentTintColor = Ink.muted
-    remove.setAccessibilityLabel(localized("Delete") + " · " + file.name)
-    fill(line([icon, title, remove], gap: 8), in: content)
-
-    var details = [file.sender, file.size >= 0 ? ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file) : nil]
-    if file.modified > 0 && file.modified < 253402300800 {
-      let date = Date(timeIntervalSince1970: Double(file.modified))
-      details.append(date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened))
-    }
-    let info = label(details.compactMap { $0 }.joined(separator: " · "), size: 10.5)
-    info.textColor = Ink.tileText
-    info.toolTip = info.stringValue
-    info.setContentHuggingPriority(.init(1), for: .horizontal)
-    status.setContentCompressionResistancePriority(.required, for: .horizontal)
-    for b in [save, saveAs, reveal] {
-      b.setAccessibilityLabel(b.title + " · " + file.name)
-      b.setContentCompressionResistancePriority(.required, for: .horizontal)
-    }
-    reveal.contentTintColor = Ink.tileText
-    let controls = line([info, status, reveal, saveAs, save], gap: 5)
-    controls.heightAnchor.constraint(greaterThanOrEqualToConstant: 26).isActive = true
-    fill(controls, in: content)
-    pin(content, to: self, x: 10, y: 9)
-  }
-  required init?(coder: NSCoder) { fatalError() }
-
-  func update(saved: URL?, busy: Bool) {
-    let incoming = file.received != nil
-    remove.isHidden = incoming
-    saveAs.isHidden = incoming
-    save.isHidden = incoming || saved != nil
-    reveal.setFiles(incoming ? [] : saved.map { [$0] } ?? [])
-    for b in [save, saveAs, remove] { b.isEnabled = !busy }
-    status.isHidden = !incoming && saved == nil
-    if let saved {
-      status.textColor = Ink.green
-      status.stringValue = localized("Saved")
-      status.toolTip = saved.path
-    }
-  }
-}
-
-private final class PeerCard: InteractiveTile {
-  let probe = FlatButton(symbol: "arrow.clockwise")
-  let send = FileButton("Send", symbol: "paperplane")
-  let content = column(4)
-  var peerID: String?
-  var drop: (([URL]) -> Void)?
-  private var dropTarget: String?
-  private let name = label("", size: 13, weight: .semibold), glyph = symbol("network", 14)
-  private let pinned = TileBadge(), subnet = label("", size: 10, weight: .medium)
-  private let dns = label("", size: 10), note = label("", size: 10)
-  private let network = line(gap: 5), details = line(), actions: AddressActions
-  init(copy: @escaping (String) -> Void) {
-    actions = AddressActions(copy: copy)
-    super.init()
-    pinned.stringValue = localized("Overview")
-    probe.imagePosition = .imageLeading
-    probe.imageHugsTitle = true
-    probe.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-    probe.setContentCompressionResistancePriority(.init(760), for: .horizontal)
-    dns.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-    name.lineBreakMode = .byTruncatingMiddle
-    registerForDraggedTypes([.fileURL])
-    fill(line([glyph, name, pinned, space(), send], gap: 6), in: content)
-    for view in [actions.view, space(), probe] { network.addArrangedSubview(view) }
-    for view in [subnet, space(), note] { details.addArrangedSubview(view) }
-    fill(network, in: content)
-    fill(dns, in: content)
-    fill(details, in: content)
-    pin(content, to: self, x: 10, y: 8)
-    dns.textColor = Ink.tileText
-    subnet.textColor = Ink.tileText
-    note.textColor = Ink.muted
-  }
-  required init?(coder: NSCoder) { fatalError() }
-  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    guard drop != nil, send.isEnabled, sender.draggingSourceOperationMask.contains(.copy) else { return [] }
-    dropTarget = peerID
-    needsDisplay = true
-    return .copy
-  }
-  override func draggingExited(_ sender: NSDraggingInfo?) {
-    dropTarget = nil
-    needsDisplay = true
-  }
-  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    defer { draggingExited(sender) }
-    guard let dropTarget, dropTarget == peerID, let drop, send.isEnabled,
-      let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-        options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return false }
-    DispatchQueue.main.async { drop(urls) }
-    return true
-  }
-  override func draw(_ dirtyRect: NSRect) {
-    super.draw(dirtyRect)
-    if let dropTarget, dropTarget == peerID {
-      Ink.accent.setStroke()
-      let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 13, yRadius: 13)
-      path.lineWidth = 2
-      path.stroke()
-    }
-  }
-  func update(_ peer: PeerInfo, id: String, title: String, selected: Bool, sample: ProbeResult?,
-    sampledAt: Date?, probing: Bool, canProbe: Bool) {
-    if peerID != id { draggingExited(nil) }
-    peerID = id
-    let offline = peer.Online == false
-    dim = offline
-    tone = selected && !offline ? Ink.accent : nil
-    name.stringValue = title
-    name.toolTip = title
-    name.textColor = offline ? Ink.muted : .labelColor
-    button.setAccessibilityLabel(title)
-    button.setAccessibilityValue(selected ? localized("Overview") : nil)
-    button.toolTip = [localized("Show peer in overview"), peer.ID].compactMap { $0 }.joined(separator: "\n")
-    glyph.image = NSImage(systemSymbolName: peer.deviceSymbol, accessibilityDescription: nil)
-    glyph.contentTintColor = name.textColor
-    pinned.tint = Ink.accent
-    pinned.isHidden = !selected
-    let routes = peer.PrimaryRoutes?.joined(separator: ", ") ?? ""
-    let lastSeen = peer.lastSeenDate.map { localized("Last seen %@", $0.formatted(date: .abbreviated, time: .shortened)) }
-    subnet.stringValue = offline ? lastSeen ?? localized("Offline")
-      : routes.isEmpty ? "" : localized("Subnet") + "  " + routes
-    subnet.toolTip = subnet.stringValue
-    subnet.isHidden = subnet.stringValue.isEmpty
-    let address = peer.TailscaleIPs?.first, hostname = peer.tailDNS
-    dns.stringValue = hostname ?? ""
-    dns.toolTip = hostname
-    dns.isHidden = (offline && !selected) || dns.stringValue.isEmpty
-    actions.update(ip: address, dns: hostname, showSSH: selected && !offline)
-    network.isHidden = offline && (!selected || (address == nil && hostname == nil))
-    probe.isHidden = offline
-    probe.isEnabled = canProbe
-    let result = sample.map { $0.displayRoute + " · " + $0.latency }
-    probe.title = probing ? localized("Probing…") : result ?? localized(sampledAt == nil ? "Probe" : "Probe failed")
-    let warning = sample?.isDERP == true || (sampledAt != nil && sample == nil)
-    probe.contentTintColor = probing ? Ink.accent : warning ? Ink.warning : Ink.tileText
-    probe.toolTip = localized("Peer probe")
-    probe.setAccessibilityLabel([title, localized("Peer probe"), probe.title].joined(separator: " · "))
-    note.stringValue = sampledAt.map { localized("Last probe %@", $0.formatted(date: .omitted, time: .standard)) }
-      ?? localized("Awaiting probe")
-    note.isHidden = !selected || offline
-    details.isHidden = subnet.isHidden && note.isHidden
   }
 }
 
@@ -792,7 +552,7 @@ private final class LatencyBar: NSView {
   }
 }
 
-private final class TileBadge: NSTextField {
+final class TileBadge: NSTextField {
   var tint: NSColor? {
     didSet {
       if tint != oldValue { needsDisplay = true }
@@ -968,49 +728,20 @@ private let cardInset: CGFloat = 7
   private let inboxList = column(8), inboxCount = TileBadge()
   private let inboxHint = label("", size: 11)
   private lazy var saveAll = FlatButton(localized("Save All")) { [weak self] in
-    guard let self, let api = self.inboxAPI else { return }
-    self.monitor.startTransfer(.save(self.unsavedFiles, to: .folder(self.saveFolder)), via: .singBox(api))
+    guard let self, let api = self.monitor.taildrop?.api else { return }
+    self.monitor.startTransfer(.save(self.monitor.unsavedFiles, to: .folder(self.saveFolder)), via: .singBox(api))
   }
   private var saveFolder: URL {
     defaults.url(forKey: "taildropSaveFolder") ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
   }
   private lazy var folderButton = FlatButton("", symbol: "chevron.down") { [weak self] in self?.chooseSaveFolder() }
-  private var inboxJob: Task<Void, Never>?, readJob: Task<Void, Never>?
-  private var deleteJobs: [String: Task<Void, Never>] = [:]
-  private var inboxAPI: TailnetAPI?, inboxFiles: [InboxFile]?
   private var inboxRows: [InboxRow] = []
-  private var unsavedFiles: [InboxFile] {
-    (inboxFiles ?? []).filter { $0.received == nil && monitor.savedFiles[$0] == nil }
-  }
-  private let resultTitle = label("", size: 11.5, weight: .semibold), resultDetail = label("", size: 11)
-  private let resultError = label("", size: 11), resultTime = label("", size: 10.5, numeric: true)
-  private let resultIcon = symbol("paperplane", 14), progress = NSProgressIndicator()
-  private let retry = FlatButton(localized("Retry")), stop = FlatButton(symbol: "xmark")
-  private let reveal = FinderButton(localized("Finder"), symbol: "folder")
-  private lazy var receipt: Surface = {
-    let box = Surface(.clear, 8), stack = column(3)
-    resultTitle.lineBreakMode = .byTruncatingMiddle
-    resultTitle.setContentCompressionResistancePriority(.init(500), for: .horizontal)
-    resultDetail.setContentHuggingPriority(.init(1), for: .horizontal)
-    resultDetail.lineBreakMode = .byTruncatingMiddle
-    resultDetail.textColor = Ink.tileText
-    resultTime.textColor = Ink.tileText
-    resultTime.setContentCompressionResistancePriority(.required, for: .horizontal)
-    resultError.textColor = Ink.warning
-    resultError.cell?.usesSingleLineMode = false
-    resultError.maximumNumberOfLines = 3
-    resultError.lineBreakMode = .byWordWrapping
-    stop.run = { [weak self] in self?.monitor.dismissTransfer() }
-    retry.run = { [weak self] in self?.retryTransfer() }
-    for b in [stop, retry, reveal] { b.setContentCompressionResistancePriority(.required, for: .horizontal) }
-    retry.contentTintColor = Ink.accent
-    progress.controlSize = .small
-    progress.maxValue = 1
-    fill(line([resultIcon, resultTitle, resultDetail, reveal, resultTime, retry, stop], gap: 5), in: stack)
-    fill(resultError, in: stack)
-    fill(progress, in: stack)
-    pin(stack, to: box, x: 7, y: 4)
-    return box
+  private lazy var receipt: TransferReceipt = {
+    let view = TransferReceipt()
+    view.stop.run = { [weak self] in self?.monitor.dismissTransfer() }
+    view.retry.run = { [weak self] in self?.retryTransfer() }
+    view.reveal.onReveal = { [weak self] in self?.revealFiles($0) }
+    return view
   }()
   private(set) var showingDialog = false
   private lazy var localStrip: NSView = {
@@ -1221,7 +952,6 @@ private let cardInset: CGFloat = 7
       localized("Refresh"), symbol: "arrow.clockwise",
       help: localized("Refresh panel data and peer probe")
     ) { [weak self] in
-      if self?.currentPage == .inbox { self?.stopInbox() }
       self?.monitor.refreshPanel()
     }
     let settings = FlatButton(localized("Settings"), symbol: "slider.horizontal.3") { [weak self] in
@@ -1357,8 +1087,11 @@ private let cardInset: CGFloat = 7
     scroll.reflectScrolledClipView(scroll.contentView)
   }
   private func buildPage() {
-    monitor.peerListVisible = currentPage == .peers
-    if currentPage != .inbox { stopInbox() }
+    monitor.tailnetPage = currentPage == .inbox ? .inbox : currentPage == .peers ? .peers : nil
+    if currentPage != .inbox && !inboxRows.isEmpty {
+      inboxRows.removeAll()
+      clear(inboxList)
+    }
     let listing = currentPage == .home || currentPage == .connections
     if !listing || listCard.superview !== body { clear(body) }
     if !listing { clearConnections() }
@@ -1560,10 +1293,20 @@ private let cardInset: CGFloat = 7
   func refresh(_ change: Monitor.Change = .all) {
     guard isViewLoaded else { return }
     if change == .transferProgress {
-      if let fraction = monitor.transfer?.progress { updateProgress(fraction) }
+      if let fraction = monitor.transfer?.progress { receipt.updateProgress(fraction) }
       return
     }
     if change == .transfer { updateTransfer(); return }
+    if change == .inboxProgress {
+      for (row, file) in zip(inboxRows, monitor.inboxFiles ?? []) where file.received != nil {
+        row.status.stringValue = receivingText(file)
+      }
+      return
+    }
+    if change == .inbox {
+      if currentPage == .inbox { renderInbox() }
+      return
+    }
     if change == .all {
       if !monitor.hasTailscale && trail.contains(.peers) {
         let previous = currentPage
@@ -1603,11 +1346,11 @@ private let cardInset: CGFloat = 7
     case .connections where connections: refreshRecent()
     case .group where routes, .groups where routes: refreshChoices()
     case .peers where peers: refreshChoices()
-    case .inbox where peers: syncInbox()
+    case .inbox where peers: renderInbox()
     case .settings where peers: updateTailState()
     default: break
     }
-    if peers && currentPage != .peers { updateTransfer() }
+    if peers && currentPage != .peers && currentPage != .inbox { updateTransfer() }
     let mode = monitor.config?.displayMode ?? monitor.apiStatus
     let source = monitor.isMihomo == true ? "Mihomo" : monitor.controller.isLocal ? "" : monitor.controller.host
     stateLabel.stringValue = source.isEmpty ? mode : source + " · " + mode
@@ -2080,7 +1823,7 @@ private let cardInset: CGFloat = 7
     localStrip.toolTip = identity + " · " + (running ? localized("Client running") : clientStatus.stringValue)
     localActions.update(ip: running ? peers.localIP : nil, dns: running ? peers.local?.tailDNS : nil)
     let source = monitor.taildrop, api = source?.api
-    let waiting = peers.inbox?.waiting
+    let waiting = monitor.standaloneWaiting
     receive.isHidden = source == nil || (api == nil && waiting == 0)
     let unread = peers.inbox?.unread ?? 0
     if api == nil {
@@ -2372,97 +2115,6 @@ private let cardInset: CGFloat = 7
 }
 
 private extension Panel {
-  func stopInbox() {
-    inboxJob?.cancel()
-    readJob?.cancel()
-    for job in deleteJobs.values { job.cancel() }
-    deleteJobs.removeAll()
-    inboxJob = nil
-    readJob = nil
-    inboxAPI = nil
-    inboxFiles = nil
-    inboxCount.isHidden = true
-    saveAll.isHidden = true
-    inboxRows.removeAll()
-    clear(inboxList)
-  }
-
-  func syncInbox() {
-    let api = monitor.taildrop?.api
-    if api != inboxAPI { stopInbox() }
-    guard let api else {
-      inboxHint.stringValue = localized("Disconnected")
-      inboxHint.isHidden = false
-      sizeDocument()
-      return
-    }
-    if inboxJob != nil {
-      markVisibleFilesRead()
-      return
-    }
-    inboxAPI = api
-    inboxHint.stringValue = localized("Loading…")
-    inboxHint.isHidden = false
-    inboxJob = Task { [weak self, session = monitor.session] in
-      // stopInbox clears cancelled jobs before a new subscription can take their place.
-      defer { if !Task.isCancelled { self?.inboxJob = nil } }
-      var delay: UInt64 = 1
-      while !Task.isCancelled {
-        do {
-          try await api.inbox(session) { files in
-            guard let self, !Task.isCancelled else { return }
-            delay = 1
-            self.updateInbox(files)
-          }
-          throw URLError(.networkConnectionLost)
-        } catch {
-          guard let self, !Task.isCancelled else { return }
-          self.inboxFiles = nil
-          self.renderInbox()
-          self.inboxHint.stringValue = error.localizedDescription
-        }
-        try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-        delay = min(30, delay * 2)
-      }
-    }
-  }
-
-  func updateInbox(_ files: [InboxFile]) {
-    guard inboxFiles != files else { return }
-    let old = inboxFiles
-    inboxFiles = files
-    // Keep buttons and focus intact when only the received byte counts change.
-    if let old, old.elementsEqual(files, by: sameInboxRow) {
-      for (row, file) in zip(inboxRows, files) where file.received != nil {
-        row.status.stringValue = receivingText(file)
-      }
-      return
-    }
-    monitor.retainSavedFiles(in: files)
-    renderInbox()
-    markVisibleFilesRead()
-  }
-
-  func markVisibleFilesRead() {
-    guard let api = inboxAPI, readJob == nil, (monitor.peers.inbox?.unread ?? 0) > 0,
-      let ready = inboxFiles?.filter({ $0.received == nil }), !ready.isEmpty else { return }
-    readJob = Task { [weak self, session = monitor.session] in
-      defer {
-        if let self, !Task.isCancelled {
-          self.readJob = nil
-          // Another file can finish while the acknowledgement is in flight.
-          if self.inboxFiles?.filter({ $0.received == nil }) != ready { self.markVisibleFilesRead() }
-        }
-      }
-      try? await api.markRead(session)
-    }
-  }
-
-  func sameInboxRow(_ lhs: InboxFile, _ rhs: InboxFile) -> Bool {
-    guard lhs.received != nil && rhs.received != nil else { return lhs == rhs }
-    return lhs.name == rhs.name && lhs.size == rhs.size && lhs.sender == rhs.sender
-  }
-
   func receivingText(_ file: InboxFile) -> String {
     let caption = localized("Receiving")
     guard let received = file.received, file.size > 0 else { return caption }
@@ -2470,15 +2122,21 @@ private extension Panel {
   }
 
   func renderInbox() {
-    guard let api = inboxAPI else { return }
+    let files = monitor.inboxFiles ?? []
+    let api = monitor.taildrop?.api
+    inboxHint.stringValue = monitor.inboxError ?? localized(api == nil ? "Disconnected" : monitor.inboxFiles == nil ? "Loading…" : "Inbox is empty")
+    inboxHint.isHidden = !files.isEmpty && monitor.inboxError == nil
+    defer { updateTransfer(); sizeDocument() }
+    guard !inboxRows.lazy.map(\.file).elementsEqual(files, by: { $0.sameRow(as: $1) }) else { return }
     clear(inboxList)
-    inboxHint.stringValue = localized("Inbox is empty")
-    inboxHint.isHidden = inboxFiles?.isEmpty == false
-    inboxRows = (inboxFiles ?? []).map { file in
+    inboxRows.removeAll()
+    guard let api else { return }
+    inboxRows = files.map { file in
       let row = InboxRow(file)
+      row.reveal.onReveal = { [weak self] in self?.revealFiles($0) }
       if file.received != nil { row.status.stringValue = receivingText(file) }
       row.save.run = { [weak self] in
-        guard let self, self.inboxFiles?.contains(file) == true else { return }
+        guard let self, self.monitor.inboxFiles?.contains(file) == true else { return }
         self.monitor.startTransfer(.save([file], to: .folder(self.saveFolder)), via: .singBox(api))
       }
       row.saveAs.run = { [weak self] in self?.saveAs(file, via: api) }
@@ -2486,8 +2144,6 @@ private extension Panel {
       fill(row, in: inboxList)
       return row
     }
-    updateTransfer()
-    sizeDocument()
   }
 
   func updateFolder() {
@@ -2524,20 +2180,19 @@ private extension Panel {
       picker.prompt = localized("Send")
       guard runDialog(picker.runModal) == .OK else { return }
       urls = picker.urls
-    } else {
-      do { try dropped.forEach { _ = try transferFileSize($0) } }
-      catch { tell(error.localizedDescription); return }
+    } else { urls = dropped }
+    guard monitor.taildrop == source, monitor.sendTarget(peer) == target else { tell(localized("Disconnected")); return }
+    let error = monitor.startTransfer(.send(urls, peer: peer, name: title), via: source) {
+      guard !dropped.isEmpty else { return true }
       let alert = NSAlert()
       alert.messageText = heading
       let names = dropped.prefix(3).map(\.lastPathComponent).joined(separator: "\n")
       alert.informativeText = via + "\n\n" + names + (dropped.count > 3 ? "\n… (\(dropped.count))" : "")
       alert.addButton(withTitle: localized("Send"))
       alert.addButton(withTitle: localized("Cancel"))
-      guard runDialog({ showAlert(alert) }) == .alertFirstButtonReturn else { return }
-      urls = dropped
+      return runDialog({ showAlert(alert) }) == .alertFirstButtonReturn
     }
-    guard monitor.taildrop == source, monitor.sendTarget(peer) == target else { tell(localized("Disconnected")); return }
-    if let error = monitor.startTransfer(.send(urls, peer: peer, name: title), via: source) { tell(error) }
+    if let error { tell(error) }
   }
 
   func pickFolder(message: String, prompt: String) -> URL? {
@@ -2559,6 +2214,12 @@ private extension Panel {
     monitor.startTransfer(.receiveAll(folder), via: source)
   }
 
+  func revealFiles(_ files: [URL]) {
+    let available = monitor.filesToReveal(files)
+    if available.count != files.count { tell(localized("File no longer available")) }
+    if !available.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(available) }
+  }
+
   func saveAs(_ file: InboxFile, via api: TailnetAPI) {
     guard monitor.transfer?.running != true else { return }
     let picker = NSSavePanel()
@@ -2567,36 +2228,19 @@ private extension Panel {
     picker.prompt = localized("Save")
     picker.message = localized("Originals stay in inbox")
     guard runDialog(picker.runModal) == .OK, let url = picker.url else { return }
-    guard api == monitor.taildrop?.api, currentPage != .inbox || inboxFiles?.contains(file) == true
+    guard api == monitor.taildrop?.api, currentPage != .inbox || monitor.inboxFiles?.contains(file) == true
     else { tell(localized("File no longer available")); return }
     monitor.startTransfer(.save([file], to: .file(url)), via: .singBox(api))
   }
 
   func deleteFile(_ file: InboxFile, via api: TailnetAPI) {
-    guard deleteJobs[file.name] == nil else { return }
+    guard !monitor.deleting(file), monitor.taildrop?.api == api else { return }
     let alert = NSAlert()
     alert.messageText = localized("Delete from %@’s inbox?", localName.stringValue)
     alert.informativeText = file.name + "\n" + localized("Saved copies on this Mac are unaffected.")
     alert.addButton(withTitle: localized("Delete")).hasDestructiveAction = true
     alert.addButton(withTitle: localized("Cancel")).keyEquivalent = "\u{1b}"
-    guard runDialog({ showAlert(alert) }) == .alertFirstButtonReturn, api == inboxAPI,
-      inboxFiles?.contains(file) == true, deleteJobs[file.name] == nil else { return }
-    deleteJobs[file.name] = Task {
-      guard !Task.isCancelled else { return }
-      var failure: Error?
-      do { try await api.delete(monitor.session, file: file) }
-      catch { failure = error }
-      guard !Task.isCancelled else { return }
-      deleteJobs[file.name] = nil
-      if let failure { tell(failure.localizedDescription) }
-      else if let files = inboxFiles, files.contains(file) {
-        // The subscription may already have removed it or delivered a replacement.
-        updateInbox(files.filter { $0 != file })
-        return
-      }
-      updateTransfer()
-    }
-    updateTransfer()
+    if runDialog({ showAlert(alert) }) == .alertFirstButtonReturn { monitor.deleteFile(file, via: api) }
   }
 
   func retryTransfer() {
@@ -2610,7 +2254,7 @@ private extension Panel {
         tell(error)
       }
     case .save(let files, let target):
-      let failed = files.filter { job.failures[$0] != nil && (inboxFiles?.contains($0) ?? true) }
+      let failed = files.filter { job.failures[$0] != nil && (monitor.inboxFiles?.contains($0) ?? true) }
       guard let file = failed.first, let api = job.source.api else { tell(localized("File no longer available")); return }
       if case .file = target { saveAs(file, via: api) }
       else { monitor.startTransfer(.save(failed, to: target), via: job.source) }
@@ -2626,16 +2270,16 @@ private extension Panel {
       receive.isEnabled = monitor.taildrop?.api != nil || !running
       for card in remoteCards { card.send.isEnabled = !running }
     } else if currentPage == .inbox {
-      let pending = unsavedFiles.count
+      let pending = monitor.unsavedFiles.count
       let done = pending == 0 && !inboxRows.contains { $0.file.received != nil }
       inboxCount.isHidden = inboxRows.isEmpty
       inboxCount.tint = done ? Ink.green : Ink.tileText
       inboxCount.stringValue = done ? localized("All saved") : pending > 0 ? localized("%ld unsaved", pending) : localized("Receiving")
       saveAll.isHidden = pending == 0
-      saveAll.isEnabled = !running && deleteJobs.isEmpty
+      saveAll.isEnabled = !running && !monitor.deletingFiles
       folderButton.isEnabled = !running
       for row in inboxRows {
-        row.update(saved: monitor.savedFiles[row.file], busy: running || deleteJobs[row.file.name] != nil)
+        row.update(saved: monitor.savedFiles[row.file], busy: running || monitor.deleting(row.file))
       }
     }
 
@@ -2649,16 +2293,14 @@ private extension Panel {
       case .save where currentPage == .inbox:
         if let file = job.currentFile {
           host = inboxRows.first { $0.file == file }?.content ?? outer
-        } else if case .finished = job.phase {
+        } else if monitor.savedOnVisibleRows {
           // Saved rows already expose their final URL and Finder action.
           host = nil
         }
       default: break
       }
     }
-    let error = job?.error
     let moved = receipt.superview !== host
-    let resize = moved || progress.isHidden == running || resultError.isHidden != (error == nil)
     if moved {
       receipt.removeFromSuperview()
       if let host {
@@ -2667,80 +2309,8 @@ private extension Panel {
         receipt.widthAnchor.constraint(equalTo: host.widthAnchor).isActive = true
       }
     }
-    defer { if resize { sizeDocument() } }
-    let indeterminate = running && job?.progress == nil
-    progress.isHidden = !running
-    if progress.isIndeterminate != indeterminate {
-      progress.isIndeterminate = indeterminate
-      if indeterminate { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
+    if receipt.update(host == nil ? nil : job, retryEnabled: job?.source == monitor.taildrop) || moved {
+      sizeDocument()
     }
-    resultError.isHidden = error == nil
-    guard let job, host != nil else { reveal.setFiles([]); return }
-    var title: String, detail: String, icon: String
-    var canRetry = error != nil, empty = false
-    let finished = !running && error == nil
-    reveal.setFiles(finished ? job.savedURLs : [])
-    switch job.action {
-    case .send(let urls, _, _):
-      icon = "paperplane"
-      title = localized(finished ? "Sent to %@" : "Sending to %@", job.destination)
-      let i = min(job.completed, urls.count - 1)
-      if urls.count == 1 { detail = urls[0].lastPathComponent }
-      else if finished { detail = localized("%ld files", urls.count) }
-      else { detail = "\(i + 1)/\(urls.count)  " + urls[i].lastPathComponent }
-      canRetry = canRetry && job.completed < urls.count
-    case .save(let files, let target):
-      icon = "arrow.down.to.line"
-      title = localized(finished ? "Saved to %@" : "Saving to %@", job.destination)
-      if files.count == 1 {
-        if case .file(let url) = target { detail = url.lastPathComponent }
-        else { detail = monitor.savedFiles[files[0]]?.lastPathComponent ?? files[0].name }
-      } else if finished { detail = localized("%ld files", files.count) }
-      else { detail = job.currentFile?.name ?? "" }
-    case .receiveAll:
-      icon = "tray.and.arrow.down"
-      empty = finished && job.completed == 0
-      title = empty ? localized("Inbox is empty") : localized(finished ? "Saved to %@" : "Saving to %@", job.destination)
-      if finished, let file = job.savedURLs.first {
-        detail = job.savedURLs.count == 1 ? file.lastPathComponent : localized("%ld files", job.savedURLs.count)
-      } else { detail = "" }
-    }
-    let color: NSColor
-    switch job.phase {
-    case .running:
-      color = Ink.accent
-      if indeterminate { resultTime.stringValue = "" }
-      else { updateProgress(job.fraction) }
-    case .finished(let time):
-      icon = empty ? "tray" : "checkmark.circle.fill"
-      color = empty ? Ink.muted : Ink.green
-      resultTime.stringValue = time.formatted(date: Calendar.current.isDateInToday(time) ? .omitted : .abbreviated, time: .shortened)
-    case .interrupted(let reason):
-      icon = "exclamationmark.circle.fill"
-      color = Ink.warning
-      title = localized("Transfer interrupted") + " · " + job.destination
-      resultTime.stringValue = ""
-      resultError.stringValue = reason
-      resultError.toolTip = reason
-    }
-    receipt.paint = color.withAlphaComponent(0.11)
-    resultIcon.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
-    resultIcon.contentTintColor = color
-    resultTitle.stringValue = title
-    resultTitle.toolTip = title
-    resultDetail.stringValue = detail.isEmpty ? "" : "· " + detail
-    resultDetail.toolTip = detail
-    resultTime.isHidden = resultTime.stringValue.isEmpty
-    retry.isHidden = !canRetry
-    stop.title = running ? localized("Cancel") : ""
-    stop.image = running ? nil : NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
-    stop.imagePosition = running ? .noImage : .imageOnly
-    stop.toolTip = localized(running ? "Cancel transfer" : "Dismiss")
-    stop.setAccessibilityLabel(stop.toolTip)
-  }
-
-  func updateProgress(_ fraction: Double) {
-    progress.doubleValue = fraction
-    resultTime.stringValue = "\(Int(fraction * 100))%"
   }
 }

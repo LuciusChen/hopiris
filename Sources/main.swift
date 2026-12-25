@@ -14,7 +14,6 @@ private struct MenuBarGraphic: Equatable {
   private static let mark = Bundle.main.image(forResource: "MenuIcon")
   let up: Reading?, down: Reading?, estimated: Bool, iconOnly: Bool, direct: Bool
   var node: String?, dimIdle = true
-  var progressWidth: Int?
 
   func image() -> NSImage {
     let nodeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -27,12 +26,6 @@ private struct MenuBarGraphic: Equatable {
       if direct && up != nil {
         NSColor.black.setFill()
         NSBezierPath(ovalIn: .init(x: 15, y: 2, width: 2.5, height: 2.5)).fill()
-      }
-      if let progressWidth {
-        NSColor.black.withAlphaComponent(0.25).setFill()
-        NSRect(x: 1, y: 0, width: 16, height: 1.5).fill()
-        NSColor.black.setFill()
-        NSRect(x: 1, y: 0, width: CGFloat(progressWidth), height: 1.5).fill()
       }
       guard !iconOnly else { return true }
       if let node {
@@ -105,12 +98,7 @@ private final class StatusDropTarget: NSView {
     }
     return []
   }
-  override func draggingExited(_ sender: NSDraggingInfo?) {
-    // Crossing into the popover must keep it open until the drop finishes.
-    if owner?.panel.view.window?.frame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) != true {
-      owner?.springLoading = false
-    }
-  }
+  // The icon can be left before the drag ends, including on the way to a peer.
   override func draggingEnded(_ sender: NSDraggingInfo) { owner?.springLoading = false }
 }
 
@@ -168,7 +156,7 @@ private final class StatusDropTarget: NSView {
       panel.refresh(change)
       if change == .all { popover.appearance = panel.view.appearance }
     }
-    guard change != .connections && change != .progress else { return }
+    guard change == .traffic || change == .all || change == .routes || change == .peers else { return }
     let includePeers = monitor.mergePeers && monitor.peers.backend == "Running"
     let rate: Rate?
     if includePeers, let local = monitor.total, let peer = monitor.peers.total {
@@ -190,8 +178,7 @@ private final class StatusDropTarget: NSView {
       estimated: includePeers,
       iconOnly: style == "icon" || style == "dual" && monitor.defaults.bool(forKey: "hideIdle") && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
       direct: monitor.config?.mode?.lowercased() == "direct", node: node,
-      dimIdle: monitor.defaults.bool(forKey: "dimIdle"),
-      progressWidth: monitor.transfer?.progress.map { max(1, Int((16 * $0).rounded())) })
+      dimIdle: monitor.defaults.bool(forKey: "dimIdle"))
     if next != graphic {
       item.button?.image = next.image()
       graphic = next
@@ -206,7 +193,6 @@ private final class StatusDropTarget: NSView {
     let status =
       (monitor.controller.isLocal ? "" : monitor.controller.origin + " · ") + readings + " · " + monitor.apiStatus
       + (includePeers ? " · Tailscale " + monitor.peerStatus : "")
-      + (monitor.transfer?.progress.map { " · Taildrop \(Int($0 * 100))%" } ?? "")
     guard item.button?.toolTip != status else { return }
     item.button?.toolTip = status
     item.button?.setAccessibilityLabel(status)

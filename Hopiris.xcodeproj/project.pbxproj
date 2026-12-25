@@ -35,6 +35,17 @@
 			<key>sourceTree</key>
 			<string>&lt;group&gt;</string>
 		</dict>
+		<key>7C192FD6931A19B54DAAE9C0</key>
+		<dict>
+			<key>isa</key>
+			<string>PBXFileReference</string>
+			<key>lastKnownFileType</key>
+			<string>sourcecode.swift</string>
+			<key>path</key>
+			<string>Sources/TailnetViews.swift</string>
+			<key>sourceTree</key>
+			<string>&lt;group&gt;</string>
+		</dict>
 		<key>0A3E27B8CA818264D75C8D81</key>
 		<dict>
 			<key>children</key>
@@ -300,6 +311,7 @@
 				<string>843AF021A60A3FC5CAD2373E</string>
 				<string>34B060F554DC443820019AA4</string>
 				<string>FFFF81E427DC2BB1A8E8F1A9</string>
+				<string>6DD3AAF5C7A21BB66507C522</string>
 				<string>F95376CA19BAD64A66151D80</string>
 				<string>946C1D343D02C7827098F328</string>
 			</array>
@@ -378,6 +390,7 @@
 				<string>6A2FA66A79C3FF849B08A25F</string>
 				<string>63004B6A9BA628FD14F39ABD</string>
 				<string>0646B95CB49FADDE02F72A9A</string>
+				<string>7C192FD6931A19B54DAAE9C0</string>
 				<string>5AC56F4D0053DB3A77639AD0</string>
 				<string>FCC11853A9D2A44617B5433D</string>
 				<string>445AFB9A10CBBAE48539A39F</string>
@@ -511,6 +524,13 @@
 		<dict>
 			<key>fileRef</key>
 			<string>0646B95CB49FADDE02F72A9A</string>
+			<key>isa</key>
+			<string>PBXBuildFile</string>
+		</dict>
+		<key>6DD3AAF5C7A21BB66507C522</key>
+		<dict>
+			<key>fileRef</key>
+			<string>7C192FD6931A19B54DAAE9C0</string>
 			<key>isa</key>
 			<string>PBXBuildFile</string>
 		</dict>

@@ -1,5 +1,12 @@
 import AppKit
 import Foundation
+import Network
+
+// Short protobuf fields from daemon/started_service.proto.
+private func field(_ n: UInt8, _ value: [UInt8]) -> [UInt8] {
+  precondition(value.count < 128)
+  return [n * 8 + 2, UInt8(value.count)] + value
+}
 
 private final class TestKeys: ControllerKeys {
   var values: [String: String] = [:]
@@ -46,11 +53,6 @@ private final class ControllerFixture: URLProtocol {
       client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
         headerFields: headers)!, cacheStoragePolicy: .notAllowed)
       if headerError { client?.urlProtocolDidFinishLoading(self); return }
-      // Short protobuf fields from daemon/started_service.proto. Deliver fragmented frames.
-      func field(_ n: UInt8, _ value: [UInt8]) -> [UInt8] {
-        precondition(value.count < 128)
-        return [n * 8 + 2, UInt8(value.count)] + value
-      }
       func send(_ bytes: [UInt8]) {
         client?.urlProtocol(self, didLoad: Data([0, 0, 0]))
         client?.urlProtocol(self, didLoad: Data([UInt8(bytes.count >> 8), UInt8(bytes.count & 255)] + bytes))
@@ -177,6 +179,74 @@ private final class ControllerFixture: URLProtocol {
   }
 }
 
+// URLProtocol cannot intercept URLSessionWebSocketTask. Use the actual socket on loopback.
+@MainActor private func checkSend() async throws {
+  let queue = DispatchQueue(label: "HopirisChecks.Taildrop")
+  let options = NWProtocolWebSocket.Options()
+  options.setClientRequestHandler(queue) { protocols, _ in
+    precondition(protocols == ["grpc-websockets"])
+    return .init(status: .accept, subprotocol: "grpc-websockets")
+  }
+  let parameters = NWParameters.tcp
+  parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+  parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
+  let listener = try NWListener(using: parameters)
+  defer { listener.cancel() }
+
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let a = dir.appendingPathComponent("a"), b = dir.appendingPathComponent("b")
+  try Data([0, 128, 255]).write(to: a)
+  try Data([42]).write(to: b)
+  let start = field(1, Array("ts".utf8)) + field(2, Array("peer".utf8))
+    + field(3, field(1, [97]) + [16, 3]) + field(3, field(1, [98]) + [16, 1])
+  func outbound(_ bytes: [UInt8]) -> Data { Data([0, 0, 0, 0, 0, UInt8(bytes.count)] + bytes) }
+  let expected = [
+    Data("Content-Type: application/grpc-web+proto\r\nAuthorization: Bearer fixture\r\n".utf8),
+    outbound(field(1, start)), outbound(field(2, field(1, [0, 128, 255]))), outbound(field(3, [])),
+    outbound(field(2, field(1, [42]))), outbound(field(3, [])), Data([1])
+  ]
+  listener.newConnectionHandler = { connection in
+    @Sendable func read(_ i: Int) {
+      connection.receiveMessage { data, _, _, error in
+        precondition(error == nil && data == expected[i], "Wrong Taildrop frame \(i)")
+        if i + 1 < expected.count { read(i + 1); return }
+        func report(_ index: UInt8, _ bytes: UInt8, _ done: UInt8) -> Data {
+          Data([0, 0, 0, 0, 8] + field(1, [8, index, 16, bytes, 24, done]))
+        }
+        // Fragment the header and coalesce the remaining updates with the trailers.
+        var reply = report(0, 1, 0) + report(0, 2, 0) + report(0, 3, 1) + report(1, 1, 1)
+        reply += Data([128, 0, 0, 0, 16]) + Data("grpc-status: 0\r\n".utf8)
+        for part in [reply.prefix(3), reply.dropFirst(3)] {
+          let binary = NWProtocolWebSocket.Metadata(opcode: .binary)
+          connection.send(content: part, contentContext: .init(identifier: "progress", metadata: [binary]),
+            isComplete: true, completion: .contentProcessed { precondition($0 == nil) })
+        }
+        connection.receiveMessage { _, _, _, _ in connection.cancel() }
+      }
+    }
+    connection.start(queue: queue)
+    read(0)
+  }
+  listener.start(queue: queue)
+  for _ in 0..<150 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+  guard let port = listener.port, let address = ControllerAddress("http://127.0.0.1:\(port.rawValue)")
+  else { throw Failure("Loopback listener did not start") }
+  let api = TailnetAPI(address: address, tag: "ts", secret: "fixture")
+  let config = URLSessionConfiguration.ephemeral
+  config.timeoutIntervalForResource = 10
+  let session = URLSession(configuration: config)
+  defer { session.invalidateAndCancel() }
+  var counts = [Int](), fractions = [Double]()
+  try await api.send(session, files: [a, b].map(OutgoingFile.init), peer: "peer") {
+    counts.append($0)
+    fractions.append($1)
+  }
+  precondition(counts == [0, 1, 2] && fractions == [0.25, 0.75, 1])
+  print("Verified WebSocket upload, throttling, both confirmations and fragmented gRPC frames")
+}
+
 @main struct Checks {
   static func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
     try JSONDecoder().decode(type, from: Data(json.utf8))
@@ -189,6 +259,7 @@ private final class ControllerFixture: URLProtocol {
     throw Failure("Fixture action timed out")
   }
   @MainActor static func main() async throws {
+    if CommandLine.arguments.contains("--socket") { try await checkSend(); return }
     let domain = "HopirisChecks." + UUID().uuidString
     let defaults = UserDefaults(suiteName: domain)!
     defer { defaults.removePersistentDomain(forName: domain) }
@@ -266,8 +337,13 @@ private final class ControllerFixture: URLProtocol {
       })
       monitor.syncPeerSampling()
       await monitor.loadRouting()
-      var deletePrompts = 0
+      var deletePrompts = 0, sendPrompts = 0
       let panel = Panel(monitor) { alert in
+        if alert.buttons.first?.title == localized("Send") {
+          precondition(alert.messageText.contains("router") && alert.informativeText.hasSuffix("tailscale\nstatus.json"))
+          sendPrompts += 1
+          return sendPrompts == 1 ? .alertSecondButtonReturn : .alertFirstButtonReturn
+        }
         precondition(alert.informativeText.hasPrefix("remove.txt\n") && alert.buttons.first?.hasDestructiveAction == true)
         deletePrompts += 1
         return deletePrompts == 1 ? .alertSecondButtonReturn : .alertFirstButtonReturn
@@ -412,14 +488,20 @@ private final class ControllerFixture: URLProtocol {
           precondition(offlineCard.superview == nil && peerButton("sleeping-phone") == nil, "Collapsed offline cards must be removed from the list")
           let symlink = directory.appendingPathComponent("linked.txt")
           try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: statusFile)
+          let card = peerButton("router")!.superview as! PeerCard
           for invalid in [directory, symlink] {
+            card.drop!([executable, invalid])
+            precondition(sendPrompts == 0 && monitor.transfer == nil)
             let error = monitor.startTransfer(.send([executable, invalid], peer: "remote", name: "router"), via: source)
             precondition(error == localized("Choose regular files only") && monitor.transfer == nil)
             precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("files").path))
           }
           let pause = directory.appendingPathComponent("pause")
           try Data().write(to: pause)
-          monitor.startTransfer(.send([executable, statusFile], peer: "remote", name: "router"), via: source)
+          card.drop!([executable, statusFile])
+          precondition(sendPrompts == 1 && monitor.transfer == nil)
+          card.drop!([executable, statusFile])
+          precondition(sendPrompts == 2 && monitor.transfer?.running == true)
           precondition(button(localized("Receive Files…"))?.isEnabled == false && monitor.transfer?.progress == nil)
           try await waitForTransfer()
           precondition(monitor.transfer?.error != nil && monitor.transfer?.completed == 1)
@@ -452,7 +534,7 @@ private final class ControllerFixture: URLProtocol {
           let waiting = directory.appendingPathComponent("waiting.json")
           try #"[{"Name":"报告.pdf","Size":1},{"Name":"notes.txt","Size":2}]"#.write(to: waiting, atomically: true, encoding: .utf8)
           button("Tailnet")!.performClick(nil)
-          for _ in 0..<100 where monitor.peers.inbox?.waiting != 2 { try await Task.sleep(nanoseconds: 20_000_000) }
+          for _ in 0..<100 where monitor.standaloneWaiting != 2 { try await Task.sleep(nanoseconds: 20_000_000) }
           let receive = localized("Receive Files…")
           precondition(button(receive + " · 2") != nil)
           monitor.startTransfer(.receiveAll(directory), via: source)
@@ -460,16 +542,17 @@ private final class ControllerFixture: URLProtocol {
           let log = try String(contentsOf: directory.appendingPathComponent("files"), encoding: .utf8)
           precondition(log.split(separator: "\n").count == 4 && log.components(separatedBy: executable.path).count == 2)
           precondition(completed && labels(panel.view).contains(localized("Inbox is empty")))
-          for _ in 0..<100 where monitor.peers.inbox?.waiting != 0 { try await Task.sleep(nanoseconds: 20_000_000) }
-          precondition(monitor.peers.inbox?.waiting == 0 && button(receive) == nil && button(receive + " · 2") == nil)
+          for _ in 0..<100 where monitor.standaloneWaiting != 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+          precondition(monitor.standaloneWaiting == 0 && button(receive) == nil && button(receive + " · 2") == nil)
           precondition(button(localized("Send")) != nil)
           try #"[{"Name":"报告 as PDF.pdf","Size":1}]"#.write(to: waiting, atomically: true, encoding: .utf8)
-          for _ in 0..<220 where monitor.peers.inbox?.waiting != 1 { try await Task.sleep(nanoseconds: 20_000_000) }
+          for _ in 0..<600 where monitor.standaloneWaiting != 1 { try await Task.sleep(nanoseconds: 20_000_000) }
           precondition(button(receive + " · 1") != nil)
           print("Verified standalone pending count, empty inbox and rediscovery on arrival")
           precondition(!labels(panel.view).contains(sent))
-          findButton(panel.view) { $0.toolTip == localized("Dismiss") }!.performClick(nil)
+          button(localized("Overview"))!.performClick(nil)
           precondition(monitor.transfer == nil && !labels(panel.view).contains(localized("Inbox is empty")))
+          button("Tailnet")!.performClick(nil)
           precondition(button(localized("Finder")) == nil)
           let folder = directory.appendingPathComponent("收件 as received", isDirectory: true)
           try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -480,19 +563,21 @@ private final class ControllerFixture: URLProtocol {
           try await waitForTransfer()
           precondition(completed && monitor.transfer?.savedURLs == [copy])
           precondition(labels(panel.view).contains("· " + copy.lastPathComponent))
-          for _ in 0..<100 where monitor.peers.inbox?.waiting != 0 { try await Task.sleep(nanoseconds: 20_000_000) }
-          precondition(monitor.peers.inbox?.waiting == 0 && button(receive + " · 1") == nil)
+          for _ in 0..<100 where monitor.standaloneWaiting != 0 { try await Task.sleep(nanoseconds: 20_000_000) }
+          precondition(monitor.standaloneWaiting == 0 && button(receive + " · 1") == nil)
           precondition(button(localized("Finder"))?.toolTip == copy.path)
           button(localized("Overview"))!.performClick(nil)
           precondition(button(localized("Finder"))?.toolTip == copy.path)
           try Data().write(to: folder.appendingPathComponent("batch"))
           try FileManager.default.removeItem(at: copy)
+          button(localized("Finder"))!.performClick(nil)
+          precondition(monitor.transfer == nil && button(localized("Finder")) == nil)
           monitor.startTransfer(.receiveAll(folder), via: source)
           try await waitForTransfer()
           let batch = [copy, folder.appendingPathComponent("notes.txt")]
           precondition(completed && monitor.transfer?.savedURLs == batch)
           precondition(button(localized("Finder"))?.toolTip == batch.map(\.path).joined(separator: "\n"))
-          monitor.dismissTransfer()
+          precondition(monitor.filesToReveal(batch) == batch && monitor.transfer == nil)
           precondition(button(localized("Finder")) == nil)
           print("Verified Finder selection for received files, including renamed copies and batches")
           try #"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.1"]},"Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
@@ -500,7 +585,7 @@ private final class ControllerFixture: URLProtocol {
           precondition(monitor.peerID == nil && monitor.probes.isEmpty && labels(panel.view).contains(localized("No peers")), "Removing the last peer must clear its probe and update the card")
           precondition(onlineList.arrangedSubviews.isEmpty, "A hidden Tailnet must release surplus cards when peers disappear")
           // This off-page poll must preserve the result until the next inbox query.
-          precondition(monitor.peers.inbox?.waiting == 0)
+          precondition(monitor.standaloneWaiting == 0)
           panel.showPeers()
           precondition(button(receive) == nil)
           button(localized("Overview"))!.performClick(nil)
@@ -676,10 +761,14 @@ private final class ControllerFixture: URLProtocol {
           precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("文件.txt").path))
           precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("报告 3.pdf").path))
           precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("partial").path))
-          print("Verified Save All, collision handling, Finder paths, partial failure and isolated retry")
+          try FileManager.default.removeItem(at: dest)
+          findButton(panel.view) { $0.toolTip == dest.path }!.performClick(nil)
+          precondition(monitor.savedFiles.count == 2 && monitor.unsavedFiles.map(\.name) == ["文件.txt"])
+          precondition(button(localized("Save to Mac"))?.isEnabled == true)
+          print("Verified Save All, missing copies, collision handling, Finder paths, partial failure and isolated retry")
           button(localized("Connections"))!.performClick(nil)
-          precondition(labels(panel.view).contains(saved))
-          precondition(button(localized("Finder"))?.toolTip == directory.appendingPathComponent("批次.csv").path)
+          precondition(monitor.transfer == nil && !labels(panel.view).contains(saved))
+          precondition(button(localized("Finder")) == nil)
           try original.write(to: dest)
           save("文件.txt")
           monitor.onChange = { [weak monitor] in if monitor?.open == true { panel.refresh($0) } }
@@ -698,6 +787,19 @@ private final class ControllerFixture: URLProtocol {
           precondition(labels(panel.view).filter { $0 == saved }.count == 1)
           findButton(panel.view) { $0.toolTip == localized("Dismiss") }!.performClick(nil)
           precondition(!labels(panel.view).contains(saved))
+          for _ in 0..<100 where monitor.taildrop == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+          save("truncated")
+          monitor.setOpen(false)
+          panel.resetNavigation()
+          try await waitForTransfer()
+          precondition(monitor.transfer?.error != nil && monitor.taildrop == nil)
+          monitor.setOpen(true)
+          panel.prepareToShow(availableHeight: 800)
+          precondition(button(localized("Retry"))?.isEnabled == false)
+          for _ in 0..<100 where monitor.taildrop == nil { try await Task.sleep(nanoseconds: 10_000_000) }
+          precondition(button(localized("Retry"))?.isEnabled == true)
+          monitor.dismissTransfer()
+          print("Verified retry stays disabled until the active endpoint returns")
           let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
           precondition(!names.contains { $0.hasPrefix(".hopiris-") })
           print("Verified Taildrop failure, cancellation, one result after navigation, reopening and dismissal")
