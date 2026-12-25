@@ -36,7 +36,7 @@ If connections show destinations but no app names, check whether sing-box is col
 
 On **Tailnet**, click **Send** beside an eligible online device or drag files from Finder onto the Hopiris menu bar icon to open **Tailnet**. Drop them on a device card and confirm the transfer. The device card shows progress and the latest result. Transfers continue with the panel closed. Reopen it to see the same receipt in Overview. Click **Cancel** to stop a transfer or × to dismiss the result. Retrying a batch skips files already confirmed as sent.
 
-With **standalone Tailscale**, **Receive Files…** shows the waiting count beside this Mac. The button hides when the inbox is empty and stays available if the count cannot be read. Choose a folder and confirm **Receive All** to move completed files out of the inbox. Tailscale renames incoming files if necessary. Click **Finder** on the receipt to select the files just saved.
+With **standalone Tailscale**, **Receive Files…** shows the waiting count beside this Mac. The button hides when the inbox is empty and stays available if the count cannot be read. Choose a folder and confirm **Receive All** to move completed files out of the inbox. Tailscale renames incoming files if necessary. Click **Finder** on the receipt to select the saved files and dismiss the receipt.
 
 ### Built-in Tailscale endpoint
 
@@ -44,7 +44,7 @@ If sing-box 1.14+ already joins your tailnet through a `tailscale` endpoint, Hop
 
 In **Settings → Tailnet source**, choose **sing-box**, enter the API service address and its `secret`, then click **Save**. Keep the Tailscale `auth_key` in sing-box. If you have multiple Tailscale endpoints, enter the desired `tag`. Hopiris stores this API secret separately in Keychain, subscribes only while the panel is open, and probes from the selected endpoint. Peer traffic is never added to the menu bar total in this mode. The API does not report subnet routes.
 
-When the endpoint supports **Taildrop**, outgoing files pass through that endpoint. Open **Inbox** and choose a destination at the top (Downloads by default). **Save to Mac** saves directly there. **Save All** skips unfinished files and copies already saved during this session. Both keep existing files on a name conflict. Choose **Save As** to rename a file or change its location. Hover over **Saved** to see the path, or click **Finder** to reveal the latest copy. Originals stay in the inbox until you confirm deletion.
+When the endpoint supports **Taildrop**, outgoing files pass through that endpoint. Open **Inbox** and choose a destination at the top (Downloads by default). **Save to Mac** saves directly there. **Save All** skips unfinished files and copies already saved during this session. Both keep existing files on a name conflict. Choose **Save As** to rename a file or change its location. Hover over **Saved** to see the path, or click **Finder** to reveal the latest copy. After saving, the file row shows the result. Leaving the inbox won’t repeat it in Overview. Originals stay in the inbox until you confirm deletion.
 
 ## In the menu bar
 
@@ -58,6 +58,10 @@ When the endpoint supports **Taildrop**, outgoing files pass through that endpoi
 <img src="Artwork/adaptive-outbounds.png" width="760" alt="Native light and dark overview cards for four configurations: a single outbound, an outbound with Tailscale, two outbounds, and both outbounds with Tailscale. Sample data.">
 
 The interface follows the system appearance and preferred language (English, Simplified Chinese, or Traditional Chinese).
+
+## Checks
+
+Run `./Tests/check.sh` on macOS to check the panel in all three languages and exercise the Taildrop upload over a local WebSocket. No Tailnet account is needed.
 
 ## Building a disk image
 

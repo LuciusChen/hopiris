@@ -7,6 +7,11 @@ struct InboxCounts: Equatable {
 struct InboxFile: Hashable {
   let name: String, size: Int64, sender: String?, modified: UInt64
   let received: Int64?
+
+  func sameRow(as other: InboxFile) -> Bool {
+    if received == nil || other.received == nil { return self == other }
+    return name == other.name && size == other.size && sender == other.sender
+  }
 }
 
 // Only an explicit Save As panel can authorize replacing an existing file.
@@ -48,12 +53,16 @@ enum SaveTarget {
   }
 }
 
-func transferFileSize(_ url: URL) throws -> Int {
-  let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-  guard url.isFileURL, info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize else {
-    throw Failure(localized("Choose regular files only"))
+struct OutgoingFile {
+  let url: URL, size: Int
+  init(_ url: URL) throws {
+    let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard url.isFileURL, info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize else {
+      throw Failure(localized("Choose regular files only"))
+    }
+    self.url = url
+    self.size = size
   }
-  return size
 }
 
 // The subset of sing-box's daemon/started_service.proto used by Tailnet.
@@ -351,17 +360,16 @@ extension TailnetAPI {
 
   // SendTaildropFiles is bidirectional. Read the endpoint's progress while writing,
   // and count a file only when the endpoint confirms it, not when our socket drains.
-  func send(_ session: URLSession, files: [URL], peer: String,
+  func send(_ session: URLSession, files: [OutgoingFile], peer: String,
     progress: @escaping @MainActor (Int, Double) -> Void) async throws {
     guard let secret, secret.rangeOfCharacter(from: .controlCharacters) == nil else {
       throw Failure(localized("Check the sing-box API secret"))
     }
     guard !files.isEmpty, !peer.isEmpty else { throw URLError(.badURL) }
     var start = field(1, tag) + field(2, peer)
-    let sizes = try files.map { url -> Int in
-      let size = try transferFileSize(url)
-      start += field(3, field(1, url.lastPathComponent) + Data([16]) + varint(size))
-      return size
+    let sizes = files.map(\.size)
+    for file in files {
+      start += field(3, field(1, file.url.lastPathComponent) + Data([16]) + varint(file.size))
     }
     guard start.count < 4 * 1024 * 1024 - 16 else { throw URLError(.dataLengthExceedsMaximum) }
     let url = URL(string: "ws" + address.origin.dropFirst(4) + "/daemon.StartedService/SendTaildropFiles")!
@@ -376,9 +384,12 @@ extension TailnetAPI {
       try await socket.send(.data(Data([0]) + frame(field(1, start))))
       try await withThrowingTaskGroup(of: Void.self) { group in
         group.addTask {
-          for url in files {
+          for item in files {
             try Task.checkCancellation()
-            let file = try FileHandle(forReadingFrom: url)
+            // A path may have become a symlink while the confirmation was on screen.
+            let fd = open(item.url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? file.close() }
             while let chunk = try file.read(upToCount: 16 * 1024 - 64), !chunk.isEmpty {
               try Task.checkCancellation()
