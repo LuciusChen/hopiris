@@ -34,7 +34,7 @@ If connections show destinations but no app names, check whether sing-box is col
 
 ### Transferring files with Taildrop
 
-On **Tailnet**, click **Send** beside an eligible online device or drop files on its card and confirm. The device card shows progress and the latest result. Transfers continue with the panel closed. Reopen it to see the same receipt in Overview. Click × to cancel an active transfer or dismiss the result. Retrying a batch skips files already confirmed as sent.
+On **Tailnet**, click **Send** beside an eligible online device or drag files from Finder onto the Hopiris menu bar icon to open **Tailnet**. Drop them on a device card and confirm the transfer. The device card shows progress and the latest result. Transfers continue with the panel closed. Reopen it to see the same receipt in Overview. Click **Cancel** to stop a transfer or × to dismiss the result. Retrying a batch skips files already confirmed as sent.
 
 With **standalone Tailscale**, **Receive Files…** shows the waiting count beside this Mac. The button hides when the inbox is empty and stays available if the count cannot be read. Choose a folder and confirm **Receive All** to move completed files out of the inbox. Tailscale renames incoming files if necessary. Click **Finder** on the receipt to select the files just saved.
 

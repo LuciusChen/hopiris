@@ -32,6 +32,12 @@ enum SaveTarget {
       let suffix = String(name.dropFirst(stem.count))
       var result = original, copy = 1
       while renamex_np(temp.path, result.path, UInt32(RENAME_EXCL)) != 0 {
+        if errno == ENOTSUP || errno == EOPNOTSUPP {
+          // Some volumes lack exclusive rename. Never replace an existing destination.
+          if copyfile(temp.path, result.path, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_EXCL)) == 0 {
+            return result
+          }
+        }
         guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         try Task.checkCancellation()
         copy += 1
@@ -121,38 +127,75 @@ struct TailnetAPI: Equatable {
     if !secret.isEmpty { request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization") }
     guard payload.count <= 65535 else { throw URLError(.dataLengthExceedsMaximum) }
     request.httpBody = frame(payload)
-    let (bytes, response) = try await session.bytes(for: request, delegate: SocketObserver.shared)
-    defer { bytes.task.cancel() }
-    let http = response as? HTTPURLResponse
-    let denied = Failure(localized("Check the sing-box API secret"))
-    if http?.statusCode == 401 || http?.value(forHTTPHeaderField: "grpc-status") == "16" { throw denied }
-    guard http?.statusCode == 200, ["application/grpc-web", "application/grpc-web+proto"].contains(http?.mimeType)
-    else { throw Failure(localized("Check the sing-box API address")) }
-
-    // The stream stays open. Bound each frame and stop reading immediately when the probe is done.
-    var iterator = bytes.makeAsyncIterator()
-    while let flag = try await iterator.next() {
+    let body = ResponseBody()
+    let task = session.dataTask(with: request)
+    task.delegate = body
+    task.resume()
+    defer { task.cancel() }
+    var frames = Frames()
+    for try await chunk in body.chunks.stream {
       try Task.checkCancellation()
-      guard flag == 0 || flag == 128 else { throw URLError(.cannotDecodeContentData) }
-      var size = 0
-      for _ in 0..<4 {
-        guard let byte = try await iterator.next() else { throw URLError(.badServerResponse) }
-        size = size << 8 | Int(byte)
+      frames.data.append(chunk)
+      while let (flag, payload) = try frames.next() {
+        try Task.checkCancellation()
+        if flag == 128 {
+          guard try finalStatus(payload) else { throw URLError(.badServerResponse) }
+          return
+        }
+        if try await consume(Message(payload[...])) { return }
       }
-      guard size <= 4 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
-      var frame = [UInt8]()
-      frame.reserveCapacity(size)
-      for _ in 0..<size {
-        guard let byte = try await iterator.next() else { throw URLError(.badServerResponse) }
-        frame.append(byte)
-      }
-      if flag == 128 {
-        guard try finalStatus(frame) else { throw URLError(.badServerResponse) }
-        return
-      }
-      if try await consume(Message(frame[...])) { return }
+      task.resume()
     }
-    throw URLError(.networkConnectionLost)
+    try Task.checkCancellation()
+    guard (task.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "grpc-status") == "0",
+      frames.data.isEmpty else { throw URLError(.networkConnectionLost) }
+  }
+}
+
+// Use URLSession's data callbacks instead of awaiting each byte of a file. Pause the
+// producer while the consumer writes to disk so a slow volume can't queue the whole file.
+private final class ResponseBody: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  let chunks = AsyncThrowingStream<Data, Error>.makeStream()
+  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    do {
+      let http = response as? HTTPURLResponse
+      if http?.statusCode == 401 { throw Failure(localized("Check the sing-box API secret")) }
+      if let status = http?.value(forHTTPHeaderField: "grpc-status") {
+        try checkStatus(status, message: http?.value(forHTTPHeaderField: "grpc-message"))
+      }
+      guard http?.statusCode == 200, ["application/grpc-web", "application/grpc-web+proto"].contains(http?.mimeType)
+      else { throw Failure(localized("Check the sing-box API address")) }
+      completionHandler(.allow)
+    } catch {
+      chunks.continuation.finish(throwing: error)
+      completionHandler(.cancel)
+    }
+  }
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    dataTask.suspend()
+    chunks.continuation.yield(data)
+  }
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    chunks.continuation.finish(throwing: error)
+  }
+}
+
+// HTTP and WebSocket messages may split either the five-byte prefix or the payload.
+private struct Frames {
+  var data = Data()
+  mutating func next() throws -> (UInt8, [UInt8])? {
+    guard data.count >= 5, let flag = data.first else { return nil }
+    guard flag == 0 || flag == 128 else { throw URLError(.cannotDecodeContentData) }
+    let size = data.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
+    guard size <= 4 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
+    guard data.count >= 5 + size else { return nil }
+    let payload = Array(data.dropFirst(5).prefix(size))
+    data.removeFirst(5 + size)
+    return (flag, payload)
   }
 }
 
@@ -170,14 +213,24 @@ private func frame(_ bytes: Data) -> Data {
   var length = UInt32(bytes.count).bigEndian
   return Data([0]) + withUnsafeBytes(of: &length) { Data($0) } + bytes
 }
-private func finalStatus(_ bytes: [UInt8]) throws -> Bool {
-  let lines = String(decoding: bytes, as: UTF8.self).lowercased().split(whereSeparator: \.isNewline)
-  guard let status = lines.first(where: { $0.hasPrefix("grpc-status:") }) else { return false }
-  switch status.dropFirst(12).trimmingCharacters(in: .whitespaces) {
-  case "0": return true
+private func checkStatus(_ status: String, message: String?) throws {
+  switch status {
+  case "0": return
   case "16": throw Failure(localized("Check the sing-box API secret"))
-  default: throw URLError(.badServerResponse)
+  default:
+    if let message, !message.isEmpty { throw Failure(message.removingPercentEncoding ?? message) }
+    throw Failure("gRPC " + status)
   }
+}
+
+private func finalStatus(_ bytes: [UInt8]) throws -> Bool {
+  let lines = String(decoding: bytes, as: UTF8.self).split(whereSeparator: \.isNewline)
+  func value(_ key: String) -> String? {
+    lines.first { $0.lowercased().hasPrefix(key) }?.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
+  }
+  guard let status = value("grpc-status:") else { return false }
+  try checkStatus(status, message: value("grpc-message:"))
+  return true
 }
 
 // Nested fields share the frame buffer.
@@ -344,18 +397,12 @@ extension TailnetAPI {
 
   private func readProgress(_ socket: URLSessionWebSocketTask, sizes: [Int],
     progress: @MainActor (Int, Double) -> Void) async throws {
-    var pending = Data(), completed = 0, sent = 0.0
+    var frames = Frames(), completed = 0, sent = 0.0, last = 0.0
     let total = sizes.reduce(0.0) { $0 + Double($1) }
     while true {
       guard case .data(let data) = try await socket.receive() else { throw URLError(.badServerResponse) }
-      pending.append(data)
-      // gRPC can split the prefix and body across WebSocket messages.
-      while pending.count >= 5 {
-        let flag = pending.first!, size = pending.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
-        guard (flag == 0 || flag == 128), size <= 4 * 1024 * 1024 else { throw URLError(.badServerResponse) }
-        if pending.count < 5 + size { break }
-        let payload = Array(pending.dropFirst(5).prefix(size))
-        pending.removeFirst(5 + size)
+      frames.data.append(data)
+      while let (flag, payload) = try frames.next() {
         if flag == 128 {
           if try finalStatus(payload) {
             guard completed == sizes.count else { throw URLError(.networkConnectionLost) }
@@ -368,11 +415,13 @@ extension TailnetAPI {
         guard completed < sizes.count, update.number(1) == completed, update.number(2) <= sizes[completed]
         else { throw URLError(.badServerResponse) }
         let current = sent + Double(update.number(2))
+        let now = ProcessInfo.processInfo.systemUptime
         if update.number(3) != 0 {
           guard update.number(2) == sizes[completed] else { throw URLError(.badServerResponse) }
           completed += 1
           sent = current
-        }
+        } else if now - last < 0.15 { continue }
+        last = now
         await progress(completed, total > 0 ? current / total : Double(completed) / Double(sizes.count))
       }
     }

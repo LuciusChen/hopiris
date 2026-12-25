@@ -10,7 +10,13 @@ private final class TestKeys: ControllerKeys {
 private final class ControllerFixture: URLProtocol {
   private static var mode = CommandLine.arguments.contains("--global") ? "Global" : CommandLine.arguments.contains("--direct") ? "Direct" : "Rule"
   private static var choice = "Auto"
-  private static var failFirstDownload = true
+  private static var failFirstDownload = true, disconnectInbox = true
+  private static var markRequests = 0
+  static var readAttempts: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return markRequests
+  }
   private static let lock = NSLock()
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -34,8 +40,12 @@ private final class ControllerFixture: URLProtocol {
       precondition(request.httpMethod == "POST" && url.port == 9095)
       precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer tail-test")
       precondition(request.value(forHTTPHeaderField: "Content-Type") == "application/grpc-web+proto")
+      let headerError = url.lastPathComponent == "DownloadTaildropFile" && body.suffix(6) == Data("header".utf8)
+      var headers = ["Content-Type": "application/grpc-web+proto"]
+      if headerError { headers["grpc-status"] = "7"; headers["grpc-message"] = "Access%20Denied" }
       client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
-        headerFields: ["Content-Type": "application/grpc-web+proto"])!, cacheStoragePolicy: .notAllowed)
+        headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+      if headerError { client?.urlProtocolDidFinishLoading(self); return }
       // Short protobuf fields from daemon/started_service.proto. Deliver fragmented frames.
       func field(_ n: UInt8, _ value: [UInt8]) -> [UInt8] {
         precondition(value.count < 128)
@@ -58,8 +68,15 @@ private final class ControllerFixture: URLProtocol {
       } else if url.lastPathComponent.contains("Taildrop") {
         let tag = field(1, Array("ts".utf8))
         precondition(body.dropFirst(5).starts(with: tag))
+        var rpcStatus = "Grpc-Status: 0\r\n"
         switch url.lastPathComponent {
         case "SubscribeTaildropInbox":
+          if Self.disconnectInbox {
+            Self.disconnectInbox = false
+            send(tag + field(2, field(1, Array("before.txt".utf8))))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+          }
           let ready = ["文件.txt", "批次.csv", "报告.pdf"].flatMap { filename -> [UInt8] in
             field(2, field(1, Array(filename.utf8)) + [16, 3] + field(3, Array("router".utf8)))
           }
@@ -68,7 +85,10 @@ private final class ControllerFixture: URLProtocol {
             send(tag + ready + receiving)
           }
           return
-        case "MarkTaildropInboxRead": send([])
+        case "MarkTaildropInboxRead":
+          Self.markRequests += 1
+          if Self.markRequests == 1 { rpcStatus = "grpc-status: 14\r\n" }
+          else { send([]) }
         case "DownloadTaildropFile":
           let requested = String(decoding: body.dropFirst(5 + tag.count + 2), as: UTF8.self)
           send([8, 3])
@@ -79,10 +99,11 @@ private final class ControllerFixture: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
             return
           }
-          precondition(["文件.txt", "批次.csv", "报告.pdf"].contains(requested))
+          if requested == "trailer" { rpcStatus = "grpc-status: 13\r\nGrpc-Message: Disk%20Full\r\n" }
+          else { precondition(["文件.txt", "批次.csv", "报告.pdf"].contains(requested)) }
         default: preconditionFailure()
         }
-        let status = Array("Grpc-Status: 0\r\n".utf8)
+        let status = Array(rpcStatus.utf8)
         client?.urlProtocol(self, didLoad: Data([128, 0, 0, 0, UInt8(status.count)] + status))
         client?.urlProtocolDidFinishLoading(self)
       } else {
@@ -378,6 +399,13 @@ private final class ControllerFixture: URLProtocol {
           precondition(gap > 0 && abs(gap - onlineList.spacing) < 0.5, "Peer cards should have consistent spacing")
           offline.performClick(nil)
           precondition(offlineCard.superview == nil && peerButton("sleeping-phone") == nil, "Collapsed offline cards must be removed from the list")
+          let symlink = directory.appendingPathComponent("linked.txt")
+          try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: statusFile)
+          for invalid in [directory, symlink] {
+            let error = monitor.startTransfer(.send([executable, invalid], peer: "remote", name: "router"), via: source)
+            precondition(error == localized("Choose regular files only") && monitor.transfer == nil)
+            precondition(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("files").path))
+          }
           let pause = directory.appendingPathComponent("pause")
           try Data().write(to: pause)
           monitor.startTransfer(.send([executable, statusFile], peer: "remote", name: "router"), via: source)
@@ -401,6 +429,15 @@ private final class ControllerFixture: URLProtocol {
           precondition(labels(panel.view).contains("· " + localized("%ld files", 2)) && monitor.transfer?.completed == 2)
           button(localized("Connections"))!.performClick(nil)
           precondition(labels(panel.view).contains(sent))
+          button(localized("Settings"))!.performClick(nil)
+          let back = findButton(panel.view) { $0.toolTip == localized("Back") }!
+          let dismiss = findButton(panel.view) { $0.toolTip == localized("Dismiss") }!
+          panel.view.layoutSubtreeIfNeeded()
+          let header = back.convert(back.bounds, to: panel.view)
+          let receipt = dismiss.convert(dismiss.bounds, to: panel.view)
+          precondition(panel.view.isFlipped ? header.maxY < receipt.minY : header.minY > receipt.maxY)
+          precondition(panel.goBack())
+          print("Verified mixed directories and links rejected before sending, receipt below secondary header")
           let waiting = directory.appendingPathComponent("waiting.json")
           try #"[{"Name":"报告.pdf","Size":1},{"Name":"notes.txt","Size":2}]"#.write(to: waiting, atomically: true, encoding: .utf8)
           button("Tailnet")!.performClick(nil)
@@ -447,10 +484,15 @@ private final class ControllerFixture: URLProtocol {
           monitor.dismissTransfer()
           precondition(button(localized("Finder")) == nil)
           print("Verified Finder selection for received files, including renamed copies and batches")
-          try #"{"BackendState":"Running","Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
+          try #"{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.1"]},"Peer":{}}"#.write(to: statusFile, atomically: true, encoding: .utf8)
           for _ in 0..<100 where monitor.peerID != nil { try await Task.sleep(nanoseconds: 50_000_000) }
           precondition(monitor.peerID == nil && monitor.probes.isEmpty && labels(panel.view).contains(localized("No peers")), "Removing the last peer must clear its probe and update the card")
           precondition(onlineList.arrangedSubviews.isEmpty, "A hidden Tailnet must release surplus cards when peers disappear")
+          // This off-page poll must preserve the result until the next inbox query.
+          precondition(monitor.peers.inbox?.waiting == 0)
+          panel.showPeers()
+          precondition(button(receive) == nil)
+          button(localized("Overview"))!.performClick(nil)
         }
         if installed && tailState != "Running" {
           precondition(labels(panel.view).contains(localized("Disconnected")))
@@ -545,9 +587,12 @@ private final class ControllerFixture: URLProtocol {
           let inbox = findButton(panel.view) { $0.accessibilityLabel() == localized("Taildrop inbox") }!
           defaults.set(directory, forKey: "taildropSaveFolder")
           inbox.performClick(nil)
-          for _ in 0..<100 where !labels(panel.view).contains(localized("Receiving") + " 40%") {
+          // The first subscription ends without trailers and the first read acknowledgement fails.
+          for _ in 0..<300 where ControllerFixture.readAttempts < 2 {
             try await Task.sleep(nanoseconds: 10_000_000)
           }
+          precondition(ControllerFixture.readAttempts >= 2 && !labels(panel.view).contains("before.txt"))
+          print("Verified inbox resubscription and read acknowledgement after a failure")
           precondition(labels(panel.view).contains("文件.txt") && labels(panel.view).contains(localized("Receiving") + " 40%"))
           precondition(button(localized("Save to Mac")) != nil && button(localized("Send")) == nil)
           precondition(button(localized("Save As")) != nil && button(localized("Save All")) != nil)
@@ -560,6 +605,11 @@ private final class ControllerFixture: URLProtocol {
             monitor.startTransfer(.save([file], to: .file(dest)), via: api)
             precondition(monitor.transfer?.running == true)
           }
+          for (name, message) in [("header", "Access Denied"), ("trailer", "Disk Full")] {
+            save(name)
+            try await waitForTransfer()
+            precondition(monitor.transfer?.error == message && (try? Data(contentsOf: dest)) == original)
+          }
           save("truncated")
           try await waitForTransfer()
           precondition(monitor.transfer?.error != nil && (try? Data(contentsOf: dest)) == original)
@@ -567,7 +617,9 @@ private final class ControllerFixture: URLProtocol {
           save("cancel")
           for _ in 0..<100 where monitor.transfer?.fraction == 0 { try await Task.sleep(nanoseconds: 10_000_000) }
           precondition(monitor.transfer?.running == true)
-          findButton(panel.view) { $0.toolTip == localized("Cancel transfer") }!.performClick(nil)
+          let cancel = findButton(panel.view) { $0.toolTip == localized("Cancel transfer") }!
+          precondition(cancel.title == localized("Cancel"))
+          cancel.performClick(nil)
           precondition(monitor.transfer == nil && (try? Data(contentsOf: dest)) == original)
           precondition(!labels(panel.view).contains(saved))
           save("文件.txt")

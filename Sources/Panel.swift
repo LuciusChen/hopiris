@@ -483,7 +483,7 @@ private final class FileButton: FlatButton {
   }
   override func draw(_ dirtyRect: NSRect) {
     let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7)
-    (primary ? NSColor.controlAccentColor.withAlphaComponent(isEnabled ? 0.85 : 0.32)
+    (primary ? Ink.accent.withAlphaComponent(isEnabled ? 0.85 : 0.32)
       : NSColor.labelColor.withAlphaComponent(0.06)).setFill()
     shape.fill()
     Ink.hair.setStroke()
@@ -1275,6 +1275,8 @@ private let cardInset: CGFloat = 7
     switchPage(offset: -64)
     return true
   }
+  func showPeers() { navigate(.peers, tab: true) }
+
   func resetNavigation() {
     feedbackWork?.cancel()
     feedback = nil
@@ -2397,37 +2399,58 @@ private extension Panel {
     inboxHint.stringValue = localized("Loading…")
     inboxHint.isHidden = false
     inboxJob = Task { [weak self, session = monitor.session] in
-      do {
-        try await api.inbox(session) { files in
-          guard let self, !Task.isCancelled, self.inboxFiles != files else { return }
-          // Keep buttons and focus intact while only the received byte counts change.
-          if let old = self.inboxFiles, old.elementsEqual(files, by: self.sameInboxRow) {
-            self.inboxFiles = files
-            for (row, file) in zip(self.inboxRows, files) where file.received != nil {
-              row.status.stringValue = self.receivingText(file)
-            }
-            return
+      // stopInbox clears cancelled jobs before a new subscription can take their place.
+      defer { if !Task.isCancelled { self?.inboxJob = nil } }
+      var delay: UInt64 = 1
+      while !Task.isCancelled {
+        do {
+          try await api.inbox(session) { files in
+            guard let self, !Task.isCancelled else { return }
+            delay = 1
+            self.updateInbox(files)
           }
-          self.inboxFiles = files
-          self.monitor.retainSavedFiles(in: files)
+          throw URLError(.networkConnectionLost)
+        } catch {
+          guard let self, !Task.isCancelled else { return }
+          self.inboxFiles = nil
           self.renderInbox()
-          self.markVisibleFilesRead()
+          self.inboxHint.stringValue = error.localizedDescription
         }
-        throw URLError(.networkConnectionLost)
-      } catch {
-        guard let self, !Task.isCancelled else { return }
-        self.inboxFiles = nil
-        self.renderInbox()
-        self.inboxHint.stringValue = error.localizedDescription
+        try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+        delay = min(30, delay * 2)
       }
     }
   }
 
+  func updateInbox(_ files: [InboxFile]) {
+    guard inboxFiles != files else { return }
+    let old = inboxFiles
+    inboxFiles = files
+    // Keep buttons and focus intact when only the received byte counts change.
+    if let old, old.elementsEqual(files, by: sameInboxRow) {
+      for (row, file) in zip(inboxRows, files) where file.received != nil {
+        row.status.stringValue = receivingText(file)
+      }
+      return
+    }
+    monitor.retainSavedFiles(in: files)
+    renderInbox()
+    markVisibleFilesRead()
+  }
+
   func markVisibleFilesRead() {
-    guard let api = inboxAPI, inboxFiles?.contains(where: { $0.received == nil }) == true else { return }
-    guard (monitor.peers.inbox?.unread ?? 0) > 0 else { readJob = nil; return }
-    guard readJob == nil else { return }
-    readJob = Task { [session = monitor.session] in try? await api.markRead(session) }
+    guard let api = inboxAPI, readJob == nil, (monitor.peers.inbox?.unread ?? 0) > 0,
+      let ready = inboxFiles?.filter({ $0.received == nil }), !ready.isEmpty else { return }
+    readJob = Task { [weak self, session = monitor.session] in
+      defer {
+        if let self, !Task.isCancelled {
+          self.readJob = nil
+          // Another file can finish while the acknowledgement is in flight.
+          if self.inboxFiles?.filter({ $0.received == nil }) != ready { self.markVisibleFilesRead() }
+        }
+      }
+      try? await api.markRead(session)
+    }
   }
 
   func sameInboxRow(_ lhs: InboxFile, _ rhs: InboxFile) -> Bool {
@@ -2497,6 +2520,8 @@ private extension Panel {
       guard runDialog(picker.runModal) == .OK else { return }
       urls = picker.urls
     } else {
+      do { try dropped.forEach { _ = try transferFileSize($0) } }
+      catch { tell(error.localizedDescription); return }
       let alert = NSAlert()
       alert.messageText = heading
       let names = dropped.prefix(3).map(\.lastPathComponent).joined(separator: "\n")
@@ -2507,7 +2532,7 @@ private extension Panel {
       urls = dropped
     }
     guard monitor.taildrop == source, monitor.sendTarget(peer) == target else { tell(localized("Disconnected")); return }
-    monitor.startTransfer(.send(urls, peer: peer, name: title), via: source)
+    if let error = monitor.startTransfer(.send(urls, peer: peer, name: title), via: source) { tell(error) }
   }
 
   func pickFolder(message: String, prompt: String) -> URL? {
@@ -2562,7 +2587,10 @@ private extension Panel {
     switch job.action {
     case .send(_, let peer, _):
       guard monitor.sendTarget(peer) != nil else { tell(localized("Offline")); return }
-      monitor.startTransfer(job.action, via: job.source, resumingAt: job.completed)
+      if let error = monitor.startTransfer(job.action, via: job.source, resumingAt: job.completed) {
+        monitor.dismissTransfer()
+        tell(error)
+      }
     case .save(let files, let target):
       let failed = files.filter { job.failures[$0] != nil && (inboxFiles?.contains($0) ?? true) }
       guard let file = failed.first, let api = job.source.api else { tell(localized("File no longer available")); return }
@@ -2614,7 +2642,8 @@ private extension Panel {
     if moved {
       receipt.removeFromSuperview()
       if let host {
-        host.insertArrangedSubview(receipt, at: host === outer ? 2 : host.arrangedSubviews.count)
+        let index = host === outer ? outer.arrangedSubviews.firstIndex(of: scroll) : nil
+        host.insertArrangedSubview(receipt, at: index ?? host.arrangedSubviews.count)
         receipt.widthAnchor.constraint(equalTo: host.widthAnchor).isActive = true
       }
     }
@@ -2683,6 +2712,9 @@ private extension Panel {
     resultDetail.toolTip = detail
     resultTime.isHidden = resultTime.stringValue.isEmpty
     retry.isHidden = !canRetry
+    stop.title = running ? localized("Cancel") : ""
+    stop.image = running ? nil : NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+    stop.imagePosition = running ? .noImage : .imageOnly
     stop.toolTip = localized(running ? "Cancel transfer" : "Dismiss")
     stop.setAccessibilityLabel(stop.toolTip)
   }

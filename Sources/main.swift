@@ -14,7 +14,7 @@ private struct MenuBarGraphic: Equatable {
   private static let mark = Bundle.main.image(forResource: "MenuIcon")
   let up: Reading?, down: Reading?, estimated: Bool, iconOnly: Bool, direct: Bool
   var node: String?, dimIdle = true
-  var progress: Double?
+  var progressWidth: Int?
 
   func image() -> NSImage {
     let nodeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -28,11 +28,11 @@ private struct MenuBarGraphic: Equatable {
         NSColor.black.setFill()
         NSBezierPath(ovalIn: .init(x: 15, y: 2, width: 2.5, height: 2.5)).fill()
       }
-      if let progress {
+      if let progressWidth {
         NSColor.black.withAlphaComponent(0.25).setFill()
         NSRect(x: 1, y: 0, width: 16, height: 1.5).fill()
         NSColor.black.setFill()
-        NSRect(x: 1, y: 0, width: max(1, (16 * progress).rounded()), height: 1.5).fill()
+        NSRect(x: 1, y: 0, width: CGFloat(progressWidth), height: 1.5).fill()
       }
       guard !iconOnly else { return true }
       if let node {
@@ -93,12 +93,34 @@ private enum AppBuild {
   }
 }
 
+// The status item only opens the destination list. A peer card accepts the drop.
+private final class StatusDropTarget: NSView {
+  weak var owner: MenuApp?
+  override func mouseDown(with event: NSEvent) { superview?.mouseDown(with: event) }
+  override func rightMouseDown(with event: NSEvent) { superview?.rightMouseDown(with: event) }
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    if sender.draggingSourceOperationMask.contains(.copy),
+      sender.draggingPasteboard.availableType(from: [.fileURL]) != nil {
+      owner?.showDropTargets()
+    }
+    return []
+  }
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    // Crossing into the popover must keep it open until the drop finishes.
+    if owner?.panel.view.window?.frame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) != true {
+      owner?.springLoading = false
+    }
+  }
+  override func draggingEnded(_ sender: NSDraggingInfo) { owner?.springLoading = false }
+}
+
 @MainActor final class MenuApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   let monitor = Monitor(), popover = NSPopover()
   lazy var panel = Panel(monitor)
   var item: NSStatusItem!
   private var graphic: MenuBarGraphic?
   private var openingUpdate = false
+  fileprivate var springLoading = false
   private var outsideClickMonitor: Any?, escapeMonitor: Any?
   func applicationDidFinishLaunching(_ notification: Notification) {
     _ = AppBuild.number // Capture the running build before Finder replaces the bundle.
@@ -119,6 +141,11 @@ private enum AppBuild {
     b.action = #selector(toggle)
     b.imagePosition = .imageOnly
     b.imageScaling = .scaleNone
+    let drop = StatusDropTarget(frame: b.bounds)
+    drop.autoresizingMask = [.width, .height]
+    drop.owner = self
+    drop.registerForDraggedTypes([.fileURL])
+    b.addSubview(drop)
     popover.behavior = .transient
     popover.delegate = self
     popover.contentViewController = panel
@@ -164,7 +191,7 @@ private enum AppBuild {
       iconOnly: style == "icon" || style == "dual" && monitor.defaults.bool(forKey: "hideIdle") && (rate.map { max($0.up, $0.down) < 1000 } ?? true),
       direct: monitor.config?.mode?.lowercased() == "direct", node: node,
       dimIdle: monitor.defaults.bool(forKey: "dimIdle"),
-      progress: monitor.transfer?.progress)
+      progressWidth: monitor.transfer?.progress.map { max(1, Int((16 * $0).rounded())) })
     if next != graphic {
       item.button?.image = next.image()
       graphic = next
@@ -179,12 +206,12 @@ private enum AppBuild {
     let status =
       (monitor.controller.isLocal ? "" : monitor.controller.origin + " · ") + readings + " · " + monitor.apiStatus
       + (includePeers ? " · Tailscale " + monitor.peerStatus : "")
-      + (next.progress.map { " · Taildrop \(Int($0 * 100))%" } ?? "")
+      + (monitor.transfer?.progress.map { " · Taildrop \(Int($0 * 100))%" } ?? "")
+    guard item.button?.toolTip != status else { return }
     item.button?.toolTip = status
     item.button?.setAccessibilityLabel(status)
   }
   @objc func toggle() {
-    guard let b = item.button else { return }
     if popover.isShown {
       popover.performClose(nil)
       return
@@ -205,15 +232,27 @@ private enum AppBuild {
       }
       return
     }
+    presentPanel()
+  }
+  fileprivate func showDropTargets() {
+    guard monitor.hasTailscale, !openingUpdate, !panel.showingDialog, monitor.transfer?.running != true else { return }
+    springLoading = true
+    if popover.isShown { panel.showPeers() }
+    else { presentPanel() }
+  }
+  private func presentPanel() {
+    guard let b = item.button else { return }
     _ = panel.view
     monitor.setOpen(true)
+    if springLoading { panel.showPeers() }
     let screen = b.window?.screen ?? NSScreen.main
     if let screen { panel.prepareToShow(availableHeight: screen.visibleFrame.height - 20) }
-    NSApp.activate(ignoringOtherApps: true)
+    popover.animates = !springLoading
+    if !springLoading { NSApp.activate(ignoringOtherApps: true) }
     popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
-    if let window = panel.view.window, window.canBecomeKey { window.makeKey() }
+    if !springLoading, let window = panel.view.window, window.canBecomeKey { window.makeKey() }
   }
-  func popoverShouldClose(_ popover: NSPopover) -> Bool { !panel.showingDialog }
+  func popoverShouldClose(_ popover: NSPopover) -> Bool { !springLoading && !panel.showingDialog }
   func popoverWillShow(_ notification: Notification) {
     escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       if let self, event.keyCode == 53, !self.panel.showingDialog, self.popover.isShown, self.panel.handleEscape() { return nil }
@@ -230,6 +269,7 @@ private enum AppBuild {
     if popover.isShown { popover.performClose(nil) }
   }
   func popoverDidClose(_ notification: Notification) {
+    springLoading = false
     if let outsideClickMonitor {
       NSEvent.removeMonitor(outsideClickMonitor)
       self.outsideClickMonitor = nil

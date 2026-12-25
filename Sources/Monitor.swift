@@ -659,8 +659,13 @@ struct TerminalProxy {
             let data = try await TailCommand().run(executable, ["status", "--json"])
             try Task.checkCancellation()
             var state = try JSONDecoder().decode(TailStatus.self, from: data)
-            if open && peerListVisible && state.BackendState == "Running" {
-              state.inbox = try? await TailCommand.inbox(executable)
+            if state.BackendState == "Running" {
+              if open && peerListVisible {
+                state.inbox = try? await TailCommand.inbox(executable)
+              } else if peers.local?.ID == state.local?.ID,
+                peers.localIP == (state.TailscaleIPs?.first ?? state.local?.TailscaleIPs?.first) {
+                state.inbox = peers.inbox
+              }
             }
             updatePeers(state)
             if state.BackendState != "Running" { seconds = 15 }
@@ -1012,16 +1017,19 @@ struct FileTransfer {
 
 // This task outlives the transient popover. Only the inbox subscription follows its page.
 extension Monitor {
-  func startTransfer(_ action: FileTransfer.Action, via source: FileTransfer.Source, resumingAt first: Int = 0) {
-    guard transferJob == nil, source == taildrop else { return }
+  @discardableResult func startTransfer(_ action: FileTransfer.Action, via source: FileTransfer.Source, resumingAt first: Int = 0) -> String? {
+    guard transferJob == nil, source == taildrop else { return nil }
     var target: String?
     if case .send(let files, let peer, _) = action {
-      guard files.indices.contains(first) else { return }
+      guard files.indices.contains(first) else { return nil }
+      // Validate the whole remaining batch before the first file can leave this Mac.
+      do { try files.dropFirst(first).forEach { _ = try transferFileSize($0) } }
+      catch { return error.localizedDescription }
       target = sendTarget(peer)
     }
     if case .save(let files, let destination) = action {
-      guard !files.isEmpty, files.allSatisfy({ $0.received == nil }) else { return }
-      if case .file = destination, files.count != 1 { return }
+      guard !files.isEmpty, files.allSatisfy({ $0.received == nil }) else { return nil }
+      if case .file = destination, files.count != 1 { return nil }
     }
     transfer = FileTransfer(source: source, action: action, sent: first)
     transferJob = Task {
@@ -1063,7 +1071,6 @@ extension Monitor {
           guard let target else { throw Failure(localized("Offline")) }
           for (index, file) in urls.enumerated().dropFirst(first) {
             try Task.checkCancellation()
-            _ = try transferFileSize(file)
             _ = try await TailCommand().run(cli, ["file", "cp", file.path, target], transfer: true)
             try Task.checkCancellation()
             transfer?.sent = index + 1
@@ -1089,6 +1096,7 @@ extension Monitor {
       onChange(.transfer)
     }
     onChange(.transfer)
+    return nil
   }
 
   func dismissTransfer() {
