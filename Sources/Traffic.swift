@@ -322,6 +322,7 @@ struct TailStatus: Decodable {
   let BackendState: String, Peer: [String: PeerSample]?
   var TailscaleIPs: [String]? = nil
   var local: PeerInfo? = nil
+  var inbox: InboxCounts? = nil
   enum CodingKeys: String, CodingKey {
     case BackendState, Peer, TailscaleIPs
     case local = "Self"
@@ -344,7 +345,8 @@ struct PeerSample: Decodable {
 struct PeerInfo: Decodable, Equatable {
   let HostName: String?, DNSName: String?, TailscaleIPs: [String]?, PrimaryRoutes: [String]?
   var Online: Bool? = nil, ID: String? = nil, PublicKey: String? = nil, LastSeen: String? = nil
-  var OS: String? = nil
+  var OS: String? = nil, TaildropTarget: Int? = nil
+  var canReceiveFiles: Bool? = nil
   var tailDNS: String? { DNSName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
   var deviceSymbol: String {
     switch OS?.lowercased() {
@@ -366,8 +368,9 @@ struct Peers {
   private(set) var items: [String: PeerInfo] = [:]
   private(set) var total: Rate?
   private(set) var localIP: String?, local: PeerInfo?, backend: String?
+  private(set) var inbox: InboxCounts?
   func sameDevices(as other: Peers) -> Bool {
-    backend == other.backend && local == other.local && localIP == other.localIP && items == other.items
+    backend == other.backend && local == other.local && localIP == other.localIP && items == other.items && inbox == other.inbox
   }
   mutating func ingest(_ status: TailStatus, at now: Double) {
     guard status.BackendState == "Running" else {
@@ -377,6 +380,7 @@ struct Peers {
       return
     }
     local = status.local
+    inbox = status.inbox
     backend = status.BackendState
     let ips = Set((status.TailscaleIPs ?? []) + (local?.TailscaleIPs ?? []))
     localIP = status.TailscaleIPs?.first ?? local?.TailscaleIPs?.first
