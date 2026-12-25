@@ -213,7 +213,7 @@ private final class StatusDropTarget: NSView {
   }
   @objc func toggle() {
     if popover.isShown {
-      popover.performClose(nil)
+      closeOnClick()
       return
     }
     guard !openingUpdate else { return }
@@ -252,7 +252,16 @@ private final class StatusDropTarget: NSView {
     popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
     if !springLoading, let window = panel.view.window, window.canBecomeKey { window.makeKey() }
   }
-  func popoverShouldClose(_ popover: NSPopover) -> Bool { !springLoading && !panel.showingDialog }
+  private func closeOnClick() {
+    // A new mouse-down already has the left button pressed again.
+    springLoading = false
+    popover.performClose(nil)
+  }
+  func popoverShouldClose(_ popover: NSPopover) -> Bool {
+    // A missed draggingEnded must never pin the panel after mouse-up.
+    if NSEvent.pressedMouseButtons & 1 == 0 { springLoading = false }
+    return !springLoading && !panel.showingDialog
+  }
   func popoverWillShow(_ notification: Notification) {
     escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       if let self, event.keyCode == 53, !self.panel.showingDialog, self.popover.isShown, self.panel.handleEscape() { return nil }
@@ -262,7 +271,7 @@ private final class StatusDropTarget: NSView {
     outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
       matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
     ) { [weak self] _ in
-      self?.popover.performClose(nil)
+      self?.closeOnClick()
     }
   }
   func applicationDidResignActive(_ notification: Notification) {
